@@ -1,0 +1,5 @@
+project_id = "wisp-worker"
+
+# wisp clients cannot send an Authorization header on the websocket upgrade
+[functions.wisp]
+verify_jwt = false

@@ -3,7 +3,8 @@
 A [Wisp](https://github.com/MercuryWorkshop/wisp-protocol) server that runs on Cloudflare Workers.
 It is a port of the server in [MercuryWorkshop/wisp-js](https://github.com/MercuryWorkshop/wisp-js),
 with Node's `net` module replaced by the Workers [`connect()`](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/)
-API from `cloudflare:sockets`.
+API from `cloudflare:sockets`. The same server is also available as a Supabase Edge Function in
+`supabase/functions/wisp/`, with `Deno.connect` in place of `connect()`.
 
 Every websocket connection multiplexes any number of TCP streams, each addressed by a client
 assigned stream ID, with the buffer/`CONTINUE` flow control from the protocol spec.
@@ -12,9 +13,11 @@ assigned stream ID, with the buffer/`CONTINUE` flow control from the protocol sp
 
 ```bash
 npm install
-npm run dev              # http://localhost:8787
-npm run test:e2e         # real worker + real TCP echo server, via the wisp-js client
-npm run deploy           # publish to Cloudflare (custom domain: wisp.ttysvc.cc)
+npm run dev                # http://localhost:8787
+npm run test:e2e           # real worker + real TCP echo server, via the wisp-js client
+npm run test:e2e:supabase  # same checks against the edge function, via `deno run`
+npm run deploy             # publish to Cloudflare (custom domain: wisp.ttysvc.cc)
+supabase functions deploy wisp   # publish the Supabase Edge Function
 ```
 
 The deployed endpoint is `wss://wisp.ttysvc.cc/` (configured as a custom domain route in
@@ -32,6 +35,28 @@ connection.onopen = () => {
 	stream.send(new TextEncoder().encode('GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n'));
 };
 ```
+
+## Supabase Edge Function
+
+The function lives in `supabase/functions/wisp/` and is served at
+`wss://<project-ref>.supabase.co/functions/v1/wisp/` (wisp clients require the trailing slash).
+`supabase/config.toml` deploys it with
+`verify_jwt = false`, because wisp clients cannot send an `Authorization` header on the websocket
+upgrade. The endpoint is public once deployed - add your own check in `fetch()` before upgrading if
+it must not be. A plain HTTP request returns the same short text response as the worker.
+
+Differences from the Worker deployment:
+
+- `Deno.upgradeWebSocket` only opens the socket after the upgrade response is written, so the
+  handshake is started from the socket's `open` event.
+- The websocket idle timeout is disabled (`idleTimeout: 0`); connections are still bounded by the
+  platform wall-clock limit, so clients have to reconnect like with any edge-deployed wisp server.
+- Nothing upstream filters destinations, so the function refuses private, loopback and link-local
+  IP literals itself (`0x48`). Set `WISP_ALLOW_PRIVATE=1` to allow them, which local development
+  and `npm run test:e2e:supabase` do. Names that resolve to a private address are not caught.
+- Ports `25`, `465` and `587` are refused (`0x48`); Deno Deploy blocks those anyway.
+- `EdgeRuntime.waitUntil()` keeps the isolate alive while the socket is open, and the function is a
+  declarative `export default { fetch }` so the edge runtime can register it.
 
 ## Protocol support
 
@@ -61,11 +86,14 @@ short text response.
 
 ## Layout
 
-| Path                         | Purpose                                                          |
-| ---------------------------- | ---------------------------------------------------------------- |
-| `src/index.ts`               | Worker entrypoint: upgrade, subprotocol negotiation              |
-| `src/wisp/packets.ts`        | Packet encode/parse, close reasons, stream types                 |
-| `src/wisp/connection.ts`     | Handshake, packet routing, stream lifecycle                      |
-| `src/wisp/stream.ts`         | One TCP stream: `connect()`, reads to websocket, buffered writes |
-| `scripts/e2e/wisp-proxy.mjs` | End-to-end checks against `wrangler dev`                         |
-| `wrangler.jsonc`             | Worker config, bindings, compatibility                           |
+| Path                              | Purpose                                                          |
+| --------------------------------- | ---------------------------------------------------------------- |
+| `src/index.ts`                    | Worker entrypoint: upgrade, subprotocol negotiation              |
+| `src/wisp/packets.ts`             | Packet encode/parse, close reasons, stream types                 |
+| `src/wisp/connection.ts`          | Handshake, packet routing, stream lifecycle                      |
+| `src/wisp/stream.ts`              | One TCP stream: `connect()`, reads to websocket, buffered writes |
+| `supabase/functions/wisp/`        | The same server as a Supabase Edge Function (`Deno.connect`)     |
+| `supabase/config.toml`            | Function config (`verify_jwt = false`)                           |
+| `scripts/e2e/serve-supabase.ts`   | Local `Deno.serve` entry used by the e2e harness                 |
+| `scripts/e2e/wisp-proxy.mjs`      | End-to-end checks against `wrangler dev` or the function         |
+| `wrangler.jsonc`                  | Worker config, bindings, compatibility                           |

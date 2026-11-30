@@ -1,20 +1,23 @@
 #!/usr/bin/env node
-// End-to-end check: run the worker with `wrangler dev`, dial a real TCP echo server
-// through it with the wisp-js client (v1 and v2), and assert on the proxied bytes.
+// End-to-end check: run the server, dial a real TCP echo server through it with the
+// wisp-js client (v1 and v2), and assert on the proxied bytes.
 //
-//   node scripts/e2e/wisp-proxy.mjs
+//   node scripts/e2e/wisp-proxy.mjs              # the Cloudflare Worker, via `wrangler dev`
+//   node scripts/e2e/wisp-proxy.mjs --supabase   # the Supabase Edge Function, via `deno run`
 //
 // Exits non-zero when any check fails.
 
 import net from 'node:net';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { client } from '@mercuryworkshop/wisp-js/client';
 
 const { ClientConnection } = client;
 
 const CHECK_TIMEOUT_MS = 10_000;
 const BOOT_TIMEOUT_MS = 45_000;
+const SUPABASE = process.argv.includes('--supabase');
 
 let failures = 0;
 
@@ -98,13 +101,7 @@ function startEchoServer() {
 	});
 }
 
-function startWorker(port) {
-	const child = spawn(
-		process.execPath,
-		['node_modules/wrangler/bin/wrangler.js', 'dev', '--ip', '127.0.0.1', '--port', String(port), '--log-level', 'info'],
-		{ stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, WRANGLER_SEND_METRICS: 'false', CI: '1' } },
-	);
-
+function trackServer(child, port, label) {
 	let output = '';
 	child.stdout.on('data', (chunk) => {
 		output += chunk;
@@ -116,7 +113,7 @@ function startWorker(port) {
 	const ready = (async () => {
 		const deadline = Date.now() + BOOT_TIMEOUT_MS;
 		while (Date.now() < deadline) {
-			if (child.exitCode !== null) throw new Error(`wrangler dev exited early:\n${output}`);
+			if (child.exitCode !== null) throw new Error(`${label} exited early:\n${output}`);
 			try {
 				const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1000) });
 				await response.text();
@@ -125,10 +122,38 @@ function startWorker(port) {
 				await sleep(200);
 			}
 		}
-		throw new Error(`wrangler dev did not become ready:\n${output}`);
+		throw new Error(`${label} did not become ready:\n${output}`);
 	})();
 
 	return { child, ready, output: () => output };
+}
+
+function startWorker(port) {
+	return trackServer(
+		spawn(
+			process.execPath,
+			['node_modules/wrangler/bin/wrangler.js', 'dev', '--ip', '127.0.0.1', '--port', String(port), '--log-level', 'info'],
+			{ stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, WRANGLER_SEND_METRICS: 'false', CI: '1' } },
+		),
+		port,
+		'wrangler dev',
+	);
+}
+
+function startSupabaseFunction(port) {
+	// WISP_ALLOW_PRIVATE lets the function dial the local echo server, like wrangler dev does
+	return trackServer(
+		spawn(
+			process.env.DENO ?? 'deno',
+			['run', '--allow-net', '--allow-env', fileURLToPath(new URL('./serve-supabase.ts', import.meta.url))],
+			{
+				stdio: ['ignore', 'pipe', 'pipe'],
+				env: { ...process.env, PORT: String(port), WISP_ALLOW_PRIVATE: '1' },
+			},
+		),
+		port,
+		'supabase function',
+	);
 }
 
 function connectWisp(url, version) {
@@ -159,14 +184,14 @@ async function echo(connection, port, payload) {
 }
 
 const echoServer = await startEchoServer();
-const workerPort = await freePort();
-const worker = startWorker(workerPort);
-const wsUrl = `ws://127.0.0.1:${workerPort}/`;
+const serverPort = await freePort();
+const server = SUPABASE ? startSupabaseFunction(serverPort) : startWorker(serverPort);
+const wsUrl = `ws://127.0.0.1:${serverPort}/`;
 const connections = [];
 
 try {
-	await worker.ready;
-	console.log(`worker ready on ${wsUrl} (echo server on 127.0.0.1:${echoServer.port})`);
+	await server.ready;
+	console.log(`${SUPABASE ? 'supabase function' : 'worker'} ready on ${wsUrl} (echo server on 127.0.0.1:${echoServer.port})`);
 
 	await check('websocket upgrade without subprotocol serves wisp v1', async () => {
 		const connection = await connectWisp(wsUrl, 1);
@@ -177,11 +202,11 @@ try {
 
 	await check('websocket upgrade with subprotocol serves wisp v2', async () => {
 		// the wisp-js client requests the `wisp-v2` subprotocol and fails the handshake
-		// if the worker does not echo it, so a successful connect proves the upgrade
+		// if the server does not echo it, so a successful connect proves the upgrade
 		const connection = await connectWisp(wsUrl, 2);
 		connections.push(connection);
 		if (connection.wisp_version !== 2 || !connection.info_received) {
-			throw new Error(`worker did not negotiate wisp v2 (version ${connection.wisp_version})`);
+			throw new Error(`server did not negotiate wisp v2 (version ${connection.wisp_version})`);
 		}
 		if (connection.max_buffer_size !== 128) {
 			throw new Error(`unexpected initial buffer size ${connection.max_buffer_size}`);
@@ -262,11 +287,11 @@ try {
 			connection.close();
 		} catch {}
 	}
-	killTree(worker.child);
+	killTree(server.child);
 	await echoServer.close();
 
 	if (failures > 0) {
-		console.error(`\n--- wrangler dev output ---\n${worker.output()}`);
+		console.error(`\n--- server output ---\n${server.output()}`);
 		console.error(`\n${failures} check(s) failed`);
 		process.exit(1);
 	}

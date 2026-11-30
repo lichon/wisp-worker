@@ -8,7 +8,8 @@
     "start": "wrangler dev",
     "test": "vitest",
     "cf-typegen": "wrangler types",
-    "test:e2e": "node scripts/e2e/wisp-proxy.mjs"
+    "test:e2e": "node scripts/e2e/wisp-proxy.mjs",
+    "test:e2e:supabase": "node scripts/e2e/wisp-proxy.mjs --supabase"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.4.3",
