@@ -1,19 +1,71 @@
 # wisp-worker
 
-A Cloudflare Worker built with TypeScript and [Wrangler](https://developers.cloudflare.com/workers/wrangler/).
+A [Wisp](https://github.com/MercuryWorkshop/wisp-protocol) server that runs on Cloudflare Workers.
+It is a port of the server in [MercuryWorkshop/wisp-js](https://github.com/MercuryWorkshop/wisp-js),
+with Node's `net` module replaced by the Workers [`connect()`](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/)
+API from `cloudflare:sockets`.
+
+Every websocket connection multiplexes any number of TCP streams, each addressed by a client
+assigned stream ID, with the buffer/`CONTINUE` flow control from the protocol spec.
 
 ## Quick start
 
 ```bash
 npm install
-npm run dev      # http://localhost:8787
-npm run deploy   # publish to Cloudflare
+npm run dev              # http://localhost:8787
+npm run test:e2e         # real worker + real TCP echo server, via the wisp-js client
+npm run deploy           # publish to Cloudflare (custom domain: wisp.ttysvc.cc)
 ```
+
+The deployed endpoint is `wss://wisp.ttysvc.cc/` (configured as a custom domain route in
+`wrangler.jsonc`, so the `workers.dev` URL is disabled).
+
+Point any wisp client at the endpoint, for example:
+
+```js
+import { client } from '@mercuryworkshop/wisp-js/client';
+
+const connection = new client.ClientConnection('ws://localhost:8787/');
+connection.onopen = () => {
+	const stream = connection.create_stream('example.com', 80);
+	stream.onmessage = (data) => console.log(new TextDecoder().decode(data));
+	stream.send(new TextEncoder().encode('GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n'));
+};
+```
+
+## Protocol support
+
+| Feature                              | Status                                         |
+| ------------------------------------ | ---------------------------------------------- |
+| Wisp v1                              | yes (used when the upgrade has no subprotocol) |
+| Wisp v2 (INFO handshake, extensions) | yes (`wisp-v2` subprotocol is echoed back)     |
+| CONNECT / DATA / CONTINUE / CLOSE    | yes, including the 128 packet send buffer      |
+| Server MOTD, password/key auth       | no                                             |
+| UDP streams                          | no - Workers only offer TCP sockets            |
+
+Endpoints must end with a trailing slash, any other path returns `404`. Plain HTTP requests get a
+short text response.
+
+## Workers limitations that shape the implementation
+
+- `connect()` is TCP only, so the UDP extension is never advertised. UDP `CONNECT` packets are
+  rejected with close reason `0x48`.
+- DNS is resolved by the platform; there is no custom resolver or pre-connect IP filtering.
+  Cloudflare already blocks private ranges, `localhost`, Cloudflare IPs and port `25`, which are
+  surfaced as `0x48` (`HostBlocked`), other connect failures as `0x03` (`NetworkError`).
+- `binaryType` defaults to `blob` on compatibility dates from 2026-03-17, so it is set to
+  `arraybuffer` before `accept()`.
+- Outbound socket count and websocket message size (32 MiB) are platform limits. The default limits
+  allow only 6 simultaneous outbound connections on the Workers Free plan (1000 on Paid), which caps
+  the number of concurrent wisp streams per isolate, not just per connection.
 
 ## Layout
 
-| Path                 | Purpose                                    |
-| -------------------- | ------------------------------------------ |
-| `src/index.ts`       | Worker entrypoint (`fetch` handler)        |
-| `wrangler.jsonc`     | Worker config, bindings, compatibility     |
-| `test/`              | Vitest suite run in the Workers runtime    |
+| Path                         | Purpose                                                          |
+| ---------------------------- | ---------------------------------------------------------------- |
+| `src/index.ts`               | Worker entrypoint: upgrade, subprotocol negotiation              |
+| `src/wisp/packets.ts`        | Packet encode/parse, close reasons, stream types                 |
+| `src/wisp/connection.ts`     | Handshake, packet routing, stream lifecycle                      |
+| `src/wisp/stream.ts`         | One TCP stream: `connect()`, reads to websocket, buffered writes |
+| `scripts/e2e/wisp-proxy.mjs` | End-to-end checks against `wrangler dev`                         |
+| `wrangler.jsonc`             | Worker config, bindings, compatibility                           |

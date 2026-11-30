@@ -7,10 +7,12 @@
     "dev": "wrangler dev",
     "start": "wrangler dev",
     "test": "vitest",
-    "cf-typegen": "wrangler types"
+    "cf-typegen": "wrangler types",
+    "test:e2e": "node scripts/e2e/wisp-proxy.mjs"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.4.3",
+    "@mercuryworkshop/wisp-js": "^0.5.4",
     "@types/node": "^26.6.11",
     "typescript": "^5.5.2",
     "vitest": "~5.0.3",
