@@ -1,7 +1,11 @@
 /**
- * `connect()` refuses Cloudflare's own IPv4 addresses, so a stream to a Cloudflare-hosted site on
- * port 443 is dialed through a NAT64 gateway instead. The gateway turns the embedded IPv4 back into
- * a v4 connection that does not originate inside Cloudflare's network.
+ * Two shapes of destination need work on top of the platform's `connect()`:
+ *
+ * - Cloudflare's own IPv4 addresses are refused, so a stream to a Cloudflare-hosted site on port
+ *   443 is dialed through a NAT64 gateway instead, which turns the embedded IPv4 back into a v4
+ *   connection that does not originate inside Cloudflare's network.
+ * - IPv6 literals are refused, so any IPv6 target is dialed under a DNS name that resolves to the
+ *   same address.
  */
 
 /**
@@ -10,8 +14,8 @@
  */
 export const NAT64_PREFIX = '2001:67c:2b0:db32::';
 
-/** `connect()` refuses IPv6 literals, so the mapped address is dialed under a DNS name instead. */
-const NAT64_DNS_SUFFIX = 'sslip.io';
+/** Wildcard resolver that turns a dashed address into a DNS name, e.g. `2606-4700--1111.sslip.io`. */
+const SLIP_DOMAIN = 'sslip.io';
 
 const NAT64_PORT = 443;
 const RESOLVE_TIMEOUT_MS = 2_000;
@@ -43,13 +47,32 @@ const cloudflare_ranges = CLOUDFLARE_IPV4_CIDRS.map(toRange);
 /** Hostname to the Cloudflare IPv4 it resolves to (`null` for anything else), cached per isolate. */
 const resolved = new Map<string, { address: string | null; expires: number }>();
 
-/** The address `connect()` should dial for this CONNECT: NAT64 for a Cloudflare IPv4 target on 443. */
+/** The address `connect()` should dial for this CONNECT: never a bare IPv6 literal, NAT64 on 443. */
 export async function resolveDialTarget(hostname: string, port: number, dohUrl: string): Promise<string> {
-	// a v6 literal is outside Cloudflare's v4 space and NAT64 cannot make it reachable
-	if (port !== NAT64_PORT || hostname.includes(':')) return hostname;
+	// a v6 literal is refused by connect(), the same address behind a DNS name is not
+	const literal = literalHostname(hostname);
+	if (literal !== null) return literal;
+
+	if (port !== NAT64_PORT) return hostname;
 	const address = isCloudflareIPv4(hostname) ? hostname : await resolveIPv4(hostname, dohUrl);
 	if (address === null) return hostname;
 	return nat64Hostname(address) ?? hostname;
+}
+
+/**
+ * `2606:4700::1111` (bracketed or not) becomes `2606-4700--1111.sslip.io`, which resolves to the
+ * same address. IPv4 literals are dialed as they are, `connect()` accepts them.
+ */
+export function literalHostname(hostname: string): string | null {
+	if (!hostname.includes(':')) return null;
+	const bare = hostname.startsWith('[') ? hostname.slice(1, -1) : hostname;
+	try {
+		// URL validates and compresses the literal, so `[...]` is what comes back
+		const { hostname: normalized } = new URL(`http://[${bare}]/`);
+		return dashedHostname(normalized.slice(1, -1));
+	} catch {
+		return null;
+	}
 }
 
 export function isCloudflareIPv4(address: string): boolean {
@@ -62,8 +85,11 @@ export function isCloudflareIPv4(address: string): boolean {
 export function nat64Hostname(address: string): string | null {
 	const value = parseIPv4(address);
 	if (value === null) return null;
-	const mapped = `${NAT64_PREFIX}${(value >>> 16).toString(16)}:${(value & 0xffff).toString(16)}`;
-	return `${mapped.replace(/:/g, '-')}.${NAT64_DNS_SUFFIX}`;
+	return dashedHostname(`${NAT64_PREFIX}${(value >>> 16).toString(16)}:${(value & 0xffff).toString(16)}`);
+}
+
+function dashedHostname(ipv6: string): string {
+	return `${ipv6.replace(/:/g, '-')}.${SLIP_DOMAIN}`;
 }
 
 async function resolveIPv4(hostname: string, dohUrl: string): Promise<string | null> {

@@ -31,7 +31,7 @@ dialed as `<dashed-ipv6>.sslip.io` through the deployed worker.
 
 ## Plan
 
-- [x] `src/wisp/nat64.ts` - Cloudflare IPv4 ranges, `nat64Hostname()`, DoH `A` lookup with a per-isolate cache, `resolveDialTarget()`
+- [x] `src/wisp/destination.ts` - Cloudflare IPv4 ranges, `nat64Hostname()`, DoH `A` lookup with a per-isolate cache, `resolveDialTarget()`
 - [x] `src/wisp/stream.ts` - `WispStream` resolves the dial target, falls back to the requested hostname when the NAT64 dial fails
 - [x] `src/wisp/connection.ts` - pass the resolver URL to `WispStream`
 - [x] `scripts/e2e/wisp-proxy.mjs` - DoH stub answers JSON `A` queries, checks that only 443 targets are looked up

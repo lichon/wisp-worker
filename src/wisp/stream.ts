@@ -1,6 +1,6 @@
 import { connect } from 'cloudflare:sockets';
 import { CLOSE_REASON } from './packets';
-import { resolveDialTarget } from './nat64';
+import { resolveDialTarget } from './destination';
 import type { WispConnection } from './connection';
 
 // Number of DATA packets the client may have queued before it has to wait for a CONTINUE packet.
@@ -42,13 +42,13 @@ export class WispStream implements Stream {
 			// Cloudflare's own IPv4s are refused by connect(), a Cloudflare target on 443 goes through NAT64
 			const target = await resolveDialTarget(this.hostname, this.port, this.dohUrl);
 			if (this.closed) return;
-			if (target !== this.hostname) console.log(`nat64 ${this.hostname}:${this.port} -> ${target}`);
+			if (target !== this.hostname) console.log(`dial ${this.hostname}:${this.port} -> ${target}`);
 			try {
 				socket = await this.dial(target);
 			} catch (error) {
 				// the NAT64 gateway is best effort, so keep the connection working the way it used to
 				if (target === this.hostname) throw error;
-				console.warn(`nat64 ${target} failed (${(error as Error).message}), dialing ${this.hostname}`);
+				console.warn(`dial ${target} failed (${(error as Error).message}), falling back to ${this.hostname}`);
 				socket = await this.dial(this.hostname);
 			}
 		} catch (error) {

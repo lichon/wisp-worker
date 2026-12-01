@@ -101,7 +101,17 @@ raw, so TLS (and its SNI) is still the client's business.
 - The gateway is best effort. If that dial fails, the stream falls back to the requested hostname,
   which is the behaviour without this. A failing or unreachable resolver also dials the hostname
   straight away.
-- Cloudflare IPv6 targets cannot be remapped and stay blocked (`0x48`).
+- Cloudflare IPv6 targets cannot be remapped and stay blocked (`0x48`); the block applies to the
+  resolved address, so hiding it behind a DNS name does not help.
+
+## IPv6 literal targets
+
+`connect()` refuses IPv6 literals in every form: bare (`2606:4700::1111`) and bracketed
+(`[2606:4700::1111]`) both close with `0x48`, while a DNS name that resolves to the same address
+connects. So a `CONNECT` whose hostname is an IPv6 literal is dialed as
+`<dashed-ipv6>.sslip.io` - `2001:67c:2b0:db32::96ab:6e6b` becomes
+`2001-67c-2b0-db32--96ab-6e6b.sslip.io` - and falls back to the literal if that dial fails. IPv4
+literals are dialed as they are, `connect()` accepts them.
 
 ## Workers limitations that shape the implementation
 
@@ -111,7 +121,7 @@ raw, so TLS (and its SNI) is still the client's business.
   Cloudflare already blocks private ranges, `localhost`, Cloudflare IPs and port `25`, which are
   surfaced as `0x48` (`HostBlocked`), other connect failures as `0x03` (`NetworkError`). Cloudflare
   IPv4 destinations on `443` are the exception: they are resolved over DoH and dialed through NAT64
-  (see above).
+  (see above). IPv6 literals are refused too, so they are dialed as DNS names (see above).
 - `binaryType` defaults to `blob` on compatibility dates from 2026-03-17, so it is set to
   `arraybuffer` before `accept()`.
 - Outbound socket count and websocket message size (32 MiB) are platform limits. The default limits
@@ -126,7 +136,7 @@ raw, so TLS (and its SNI) is still the client's business.
 | `src/wisp/packets.ts`             | Packet encode/parse, close reasons, stream types                 |
 | `src/wisp/connection.ts`          | Handshake, packet routing, stream lifecycle                      |
 | `src/wisp/stream.ts`              | One TCP stream: `connect()`, reads to websocket, buffered writes |
-| `src/wisp/nat64.ts`              | Cloudflare IPv4 detection and NAT64 dialing for 443 targets      |
+| `src/wisp/destination.ts`        | Dial target rewriting: IPv6 literals, Cloudflare IPv4 on 443     |
 | `src/wisp/dns.ts`                 | UDP/53 streams relayed through DNS over HTTPS                    |
 | `supabase/functions/wisp/`        | The same server as a Supabase Edge Function (`Deno.connect`)     |
 | `supabase/functions/wisp/dns.ts`  | UDP/53 streams relayed through DNS over HTTPS                    |
