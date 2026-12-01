@@ -5,12 +5,20 @@ import type { WispConnection } from './connection.ts';
 export const SEND_BUFFER_SIZE = 128;
 const READ_BUFFER_SIZE = 16 * 1024;
 
+/** Anything the connection can route client DATA packets into. */
+export interface Stream {
+	readonly streamId: number;
+	open(): Promise<void> | void;
+	push(data: Uint8Array): void;
+	destroy(): void;
+}
+
 /**
  * A single proxied TCP stream. Reads from the Deno socket are forwarded to the
  * websocket as DATA packets, DATA packets from the websocket are buffered and written
  * to the socket in order.
  */
-export class WispStream {
+export class WispStream implements Stream {
 	private tcp: Deno.TcpConn | null = null;
 	private queue: Uint8Array[] = [];
 	private wake: (() => void) | null = null;

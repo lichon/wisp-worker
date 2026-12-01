@@ -1,28 +1,33 @@
 import {
 	CLOSE_REASON,
+	EXTENSION,
 	PACKET_TYPE,
 	STREAM_TYPE,
 	WISP_VERSION,
 	encodeClose,
 	encodeContinue,
 	encodeData,
+	encodeExtension,
 	encodeInfo,
 	parseCloseReason,
 	parseConnect,
 	parsePacket,
 	type Packet,
 } from './packets.ts';
-import { SEND_BUFFER_SIZE, WispStream } from './stream.ts';
+import { SEND_BUFFER_SIZE, WispStream, type Stream } from './stream.ts';
+import { DnsStream } from './dns.ts';
 
 const HANDSHAKE_TIMEOUT_MS = 10_000;
 // Deno Deploy refuses outbound connections on the SMTP ports
 const BLOCKED_PORTS = new Set([25, 465, 587]);
+// the only UDP service the function can serve, relayed through DNS over HTTPS
+const DNS_PORT = 53;
 // nothing upstream stops the function from reaching private addresses, so it has to check itself
 const ALLOW_PRIVATE = Deno.env.get('WISP_ALLOW_PRIVATE') === '1';
 
 /** State for a single wisp websocket: handshake, packet routing and stream lifecycle. */
 export class WispConnection {
-	private readonly streams = new Map<number, WispStream>();
+	private readonly streams = new Map<number, Stream>();
 	private ready = false;
 	private closed = false;
 	private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -47,7 +52,8 @@ export class WispConnection {
 
 	private beginHandshake(): void {
 		if (this.version === 2) {
-			this.send(encodeInfo(WISP_VERSION, 0));
+			// UDP is only offered for DNS, but the client needs the extension to open any UDP stream
+			this.send(encodeInfo(WISP_VERSION, 0, encodeExtension(EXTENSION.UDP)));
 			// the client must answer the INFO packet with its own INFO packet
 			this.handshakeTimer = setTimeout(() => {
 				if (!this.ready) this.socket.close(1002, 'wisp handshake timeout');
@@ -136,7 +142,10 @@ export class WispConnection {
 				return;
 			}
 
-			const stream = new WispStream(this, streamId, info.hostname, info.port);
+			const stream =
+				info.streamType === STREAM_TYPE.UDP
+					? new DnsStream(this, streamId)
+					: new WispStream(this, streamId, info.hostname, info.port);
 			this.streams.set(streamId, stream);
 			void stream.open();
 			return;
@@ -188,9 +197,12 @@ function toBytes(data: unknown): Uint8Array | null {
 
 /** Returns a close reason when the destination must not be dialed, otherwise null. */
 function blockedReason(streamType: number, hostname: string, port: number): number | null {
-	// only TCP is proxied, wisp UDP streams cannot be served
-	if (streamType !== STREAM_TYPE.TCP) return CLOSE_REASON.HostBlocked;
 	if (port === 0 || hostname.length > 253) return CLOSE_REASON.InvalidInfo;
+	if (streamType === STREAM_TYPE.UDP) {
+		// DNS is the only datagram service here; it never dials the requested hostname
+		return port === DNS_PORT ? null : CLOSE_REASON.HostBlocked;
+	}
+	if (streamType !== STREAM_TYPE.TCP) return CLOSE_REASON.HostBlocked;
 	if (BLOCKED_PORTS.has(port)) return CLOSE_REASON.HostBlocked;
 	if (!ALLOW_PRIVATE && isPrivateHost(hostname)) return CLOSE_REASON.HostBlocked;
 	return null;

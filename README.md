@@ -55,6 +55,12 @@ Differences from the Worker deployment:
   IP literals itself (`0x48`). Set `WISP_ALLOW_PRIVATE=1` to allow them, which local development
   and `npm run test:e2e:supabase` do. Names that resolve to a private address are not caught.
 - Ports `25`, `465` and `587` are refused (`0x48`); Deno Deploy blocks those anyway.
+- UDP is only served for DNS: the v2 `INFO` packet advertises the UDP extension, and a UDP `CONNECT`
+  to port `53` is relayed to a DNS over HTTPS resolver (RFC 8484 `POST`, one query per DATA packet)
+  instead of opening a socket. Any other UDP port is refused (`0x48`). `DNS_DOH_URL` selects the
+  resolver, defaulting to `https://cloudflare-dns.com/dns-query`; the `CONNECT` hostname is ignored
+  because no socket is dialed. Queries on a stream are answered in order, and the stream stays open
+  for more of them until the client closes it.
 - `EdgeRuntime.waitUntil()` keeps the isolate alive while the socket is open, and the function is a
   declarative `export default { fetch }` so the edge runtime can register it.
 
@@ -66,7 +72,7 @@ Differences from the Worker deployment:
 | Wisp v2 (INFO handshake, extensions) | yes (`wisp-v2` subprotocol is echoed back)     |
 | CONNECT / DATA / CONTINUE / CLOSE    | yes, including the 128 packet send buffer      |
 | Server MOTD, password/key auth       | no                                             |
-| UDP streams                          | no - Workers only offer TCP sockets            |
+| UDP streams                          | DNS only (UDP/53 over DoH) on the function      |
 
 Endpoints must end with a trailing slash, any other path returns `404`. Plain HTTP requests get a
 short text response.
@@ -93,6 +99,7 @@ short text response.
 | `src/wisp/connection.ts`          | Handshake, packet routing, stream lifecycle                      |
 | `src/wisp/stream.ts`              | One TCP stream: `connect()`, reads to websocket, buffered writes |
 | `supabase/functions/wisp/`        | The same server as a Supabase Edge Function (`Deno.connect`)     |
+| `supabase/functions/wisp/dns.ts`  | UDP/53 streams relayed through DNS over HTTPS                    |
 | `supabase/config.toml`            | Function config (`verify_jwt = false`)                           |
 | `scripts/e2e/serve-supabase.ts`   | Local `Deno.serve` entry used by the e2e harness                 |
 | `scripts/e2e/wisp-proxy.mjs`      | End-to-end checks against `wrangler dev` or the function         |

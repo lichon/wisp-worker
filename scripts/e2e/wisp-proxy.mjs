@@ -8,6 +8,7 @@
 // Exits non-zero when any check fails.
 
 import net from 'node:net';
+import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -140,7 +141,7 @@ function startWorker(port) {
 	);
 }
 
-function startSupabaseFunction(port) {
+function startSupabaseFunction(port, dohPort) {
 	// WISP_ALLOW_PRIVATE lets the function dial the local echo server, like wrangler dev does
 	return trackServer(
 		spawn(
@@ -148,12 +149,68 @@ function startSupabaseFunction(port) {
 			['run', '--allow-net', '--allow-env', fileURLToPath(new URL('./serve-supabase.ts', import.meta.url))],
 			{
 				stdio: ['ignore', 'pipe', 'pipe'],
-				env: { ...process.env, PORT: String(port), WISP_ALLOW_PRIVATE: '1' },
+				env: {
+					...process.env,
+					PORT: String(port),
+					WISP_ALLOW_PRIVATE: '1',
+					// the local stub keeps the DNS checks off the network
+					DNS_DOH_URL: `http://127.0.0.1:${dohPort}/dns-query`,
+				},
 			},
 		),
 		port,
 		'supabase function',
 	);
+}
+
+const DNS_ANSWER_IP = [1, 2, 3, 4];
+
+/** Builds an A query for `name` with the given transaction id. */
+function dnsQuery(name, id) {
+	const header = Buffer.alloc(12);
+	header.writeUInt16BE(id, 0);
+	header.writeUInt16BE(0x0100, 2); // recursion desired
+	header.writeUInt16BE(1, 4); // QDCOUNT
+	const parts = [header];
+	for (const label of name.split('.')) parts.push(Buffer.from([label.length]), Buffer.from(label));
+	parts.push(Buffer.from([0, 0, 1, 0, 1])); // root label, type A, class IN
+	return Buffer.concat(parts);
+}
+
+/** Answers any query with a single A record, so the resolver never needs the network. */
+function dnsAnswer(query) {
+	let offset = 12;
+	while (offset < query.length && query[offset] !== 0) offset += query[offset] + 1;
+	const questionEnd = offset + 5; // root label, qtype, qclass
+	if (questionEnd > query.length) throw new Error('malformed DNS query');
+	const header = Buffer.from(query.subarray(0, 12));
+	header.writeUInt16BE(0x8180, 2); // response, recursion desired + available, no error
+	header.writeUInt16BE(1, 6); // ANCOUNT
+	header.writeUInt16BE(0, 8); // NSCOUNT
+	header.writeUInt16BE(0, 10); // ARCOUNT
+	const answer = Buffer.from([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, ...DNS_ANSWER_IP]);
+	return Buffer.concat([header, query.subarray(12, questionEnd), answer]);
+}
+
+/** Minimal DNS-over-HTTPS resolver (RFC 8484 POST), used instead of the real one in DNS checks. */
+function startDohServer() {
+	const server = http.createServer((request, response) => {
+		const chunks = [];
+		request.on('data', (chunk) => chunks.push(chunk));
+		request.on('end', () => {
+			const answer = dnsAnswer(Buffer.concat(chunks));
+			response.writeHead(200, { 'Content-Type': 'application/dns-message' });
+			response.end(answer);
+		});
+	});
+	return new Promise((resolve) => {
+		server.listen(0, '127.0.0.1', () => {
+			resolve({
+				port: server.address().port,
+				close: () => new Promise((done) => server.close(done)),
+			});
+		});
+	});
 }
 
 function connectWisp(url, version) {
@@ -184,8 +241,9 @@ async function echo(connection, port, payload) {
 }
 
 const echoServer = await startEchoServer();
+const dohServer = SUPABASE ? await startDohServer() : null;
 const serverPort = await freePort();
-const server = SUPABASE ? startSupabaseFunction(serverPort) : startWorker(serverPort);
+const server = SUPABASE ? startSupabaseFunction(serverPort, dohServer.port) : startWorker(serverPort);
 const wsUrl = `ws://127.0.0.1:${serverPort}/`;
 const connections = [];
 
@@ -278,6 +336,44 @@ try {
 		await waitFor(() => echoServer.closedCount() > before, 'upstream socket close');
 		connection.close();
 	});
+
+	if (SUPABASE) {
+		await check('udp dns streams are answered over dns over https', async () => {
+			const connection = await connectWisp(wsUrl, 2);
+			connections.push(connection);
+			if (!connection.udp_enabled) throw new Error('server did not advertise the UDP extension');
+
+			const stream = connection.create_stream('1.1.1.1', 53, 'udp');
+			const reply = new Promise((resolve, reject) => {
+				stream.onmessage = (data) => resolve(Buffer.from(data));
+				stream.onclose = (reason) => reject(new Error(`stream closed (reason 0x${(reason ?? 0).toString(16)})`));
+			});
+			stream.send(dnsQuery('example.com', 0x1234));
+
+			const response = await reply;
+			if (response.readUInt16BE(0) !== 0x1234) throw new Error(`transaction id was not preserved: ${response.toString('hex')}`);
+			if ((response.readUInt16BE(2) & 0x8000) === 0) throw new Error('response is not a DNS answer');
+			if (response.readUInt16BE(6) !== 1) throw new Error('expected a single answer record');
+			if (!response.subarray(-4).equals(Buffer.from(DNS_ANSWER_IP))) throw new Error(`unexpected answer: ${response.toString('hex')}`);
+			stream.close();
+			connection.close();
+		});
+
+		await check('udp streams to ports other than 53 are refused', async () => {
+			const connection = await connectWisp(wsUrl, 2);
+			connections.push(connection);
+			const stream = connection.create_stream('1.1.1.1', 5353, 'udp');
+			const reason = await withTimeout(
+				new Promise((resolve) => {
+					stream.onclose = (value) => resolve(value);
+				}),
+				CHECK_TIMEOUT_MS,
+				'close packet for blocked udp stream',
+			);
+			if (reason !== 0x48) throw new Error(`expected HostBlocked (0x48), got 0x${Number(reason ?? 0).toString(16)}`);
+			connection.close();
+		});
+	}
 } catch (error) {
 	failures++;
 	console.error(`FAIL setup\n${error?.stack ?? error}`);
@@ -289,6 +385,7 @@ try {
 	}
 	killTree(server.child);
 	await echoServer.close();
+	await dohServer?.close();
 
 	if (failures > 0) {
 		console.error(`\n--- server output ---\n${server.output()}`);
