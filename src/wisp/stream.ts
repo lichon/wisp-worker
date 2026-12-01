@@ -1,5 +1,6 @@
 import { connect } from 'cloudflare:sockets';
 import { CLOSE_REASON } from './packets';
+import { resolveDialTarget } from './nat64';
 import type { WispConnection } from './connection';
 
 // Number of DATA packets the client may have queued before it has to wait for a CONTINUE packet.
@@ -32,28 +33,30 @@ export class WispStream implements Stream {
 		readonly streamId: number,
 		readonly hostname: string,
 		readonly port: number,
+		private readonly dohUrl: string,
 	) {}
 
 	async open(): Promise<void> {
 		let socket: Socket;
 		try {
-			socket = connect({ hostname: this.hostname, port: this.port });
+			// Cloudflare's own IPv4s are refused by connect(), a Cloudflare target on 443 goes through NAT64
+			const target = await resolveDialTarget(this.hostname, this.port, this.dohUrl);
+			if (this.closed) return;
+			if (target !== this.hostname) console.log(`nat64 ${this.hostname}:${this.port} -> ${target}`);
+			try {
+				socket = await this.dial(target);
+			} catch (error) {
+				// the NAT64 gateway is best effort, so keep the connection working the way it used to
+				if (target === this.hostname) throw error;
+				console.warn(`nat64 ${target} failed (${(error as Error).message}), dialing ${this.hostname}`);
+				socket = await this.dial(this.hostname);
+			}
 		} catch (error) {
 			this.conn.closeStream(this.streamId, connectErrorReason(error));
 			return;
 		}
 
 		this.socket = socket;
-		// a failed socket rejects `closed`; the read loop reports the failure instead
-		socket.closed.catch(() => {});
-
-		try {
-			await socket.opened;
-		} catch (error) {
-			this.conn.closeStream(this.streamId, connectErrorReason(error));
-			return;
-		}
-
 		if (this.closed) {
 			socket.close().catch(() => {});
 			return;
@@ -86,6 +89,19 @@ export class WispStream implements Stream {
 		this.wake = null;
 		this.socket?.close().catch(() => {});
 		this.socket = null;
+	}
+
+	private async dial(hostname: string): Promise<Socket> {
+		const socket = connect({ hostname, port: this.port });
+		// a failed socket rejects `closed`; the read loop reports the failure instead
+		socket.closed.catch(() => {});
+		try {
+			await socket.opened;
+		} catch (error) {
+			socket.close().catch(() => {});
+			throw error;
+		}
+		return socket;
 	}
 
 	private async readLoop(): Promise<void> {

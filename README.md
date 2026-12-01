@@ -8,7 +8,8 @@ API from `cloudflare:sockets`. The same server is also available as a Supabase E
 
 Every websocket connection multiplexes any number of TCP streams, each addressed by a client
 assigned stream ID, with the buffer/`CONTINUE` flow control from the protocol spec. UDP streams are
-served for DNS only, relayed through DNS over HTTPS.
+served for DNS only, relayed through DNS over HTTPS. TCP streams to Cloudflare-hosted sites on port
+`443` are dialed through a NAT64 gateway, because `connect()` refuses Cloudflare's own IPv4s.
 
 ## Quick start
 
@@ -81,13 +82,36 @@ stays open for more of them until the client closes it.
 Endpoints must end with a trailing slash, any other path returns `404`. Plain HTTP requests get a
 short text response.
 
+## Cloudflare-hosted sites on 443
+
+`connect()` refuses Cloudflare's own IPv4 addresses, so a stream to a Cloudflare-hosted site on port
+`443` is dialed through a public NAT64 gateway instead. The gateway maps an IPv4 embedded in its `/96`
+prefix back to a v4 connection that does not originate inside Cloudflare's network. The socket stays
+raw, so TLS (and its SNI) is still the client's business.
+
+- Only port `443` is inspected, and only for hostnames that are not an IPv6 literal. An IPv4 literal
+  is checked directly, a hostname costs one DoH `A` query against `DNS_DOH_URL`, cached per isolate
+  for 5 minutes (negative answers included). Everything else is dialed as-is.
+- The address must land in [Cloudflare's IPv4 ranges](https://www.cloudflare.com/ips-v4); other
+  destinations are dialed unchanged.
+- The mapped address is dialed as `<dashed-ipv6>.sslip.io` rather than as an IPv6 literal, because
+  `connect()` rejects IPv6 literals (`0x48`) while a hostname resolving to the same address works.
+  `104.16.132.229` therefore becomes `2001-67c-2b0-db32--6810-84e5.sslip.io`, i.e.
+  `2001:67c:2b0:db32::6810:84e5` on the TREX gateway.
+- The gateway is best effort. If that dial fails, the stream falls back to the requested hostname,
+  which is the behaviour without this. A failing or unreachable resolver also dials the hostname
+  straight away.
+- Cloudflare IPv6 targets cannot be remapped and stay blocked (`0x48`).
+
 ## Workers limitations that shape the implementation
 
 - `connect()` is TCP only and there are no UDP sockets, so UDP is served as DNS over HTTPS (see
   above) and every other datagram service is refused with `0x48`.
 - DNS is resolved by the platform; there is no custom resolver or pre-connect IP filtering.
   Cloudflare already blocks private ranges, `localhost`, Cloudflare IPs and port `25`, which are
-  surfaced as `0x48` (`HostBlocked`), other connect failures as `0x03` (`NetworkError`).
+  surfaced as `0x48` (`HostBlocked`), other connect failures as `0x03` (`NetworkError`). Cloudflare
+  IPv4 destinations on `443` are the exception: they are resolved over DoH and dialed through NAT64
+  (see above).
 - `binaryType` defaults to `blob` on compatibility dates from 2026-03-17, so it is set to
   `arraybuffer` before `accept()`.
 - Outbound socket count and websocket message size (32 MiB) are platform limits. The default limits
@@ -102,6 +126,7 @@ short text response.
 | `src/wisp/packets.ts`             | Packet encode/parse, close reasons, stream types                 |
 | `src/wisp/connection.ts`          | Handshake, packet routing, stream lifecycle                      |
 | `src/wisp/stream.ts`              | One TCP stream: `connect()`, reads to websocket, buffered writes |
+| `src/wisp/nat64.ts`              | Cloudflare IPv4 detection and NAT64 dialing for 443 targets      |
 | `src/wisp/dns.ts`                 | UDP/53 streams relayed through DNS over HTTPS                    |
 | `supabase/functions/wisp/`        | The same server as a Supabase Edge Function (`Deno.connect`)     |
 | `supabase/functions/wisp/dns.ts`  | UDP/53 streams relayed through DNS over HTTPS                    |

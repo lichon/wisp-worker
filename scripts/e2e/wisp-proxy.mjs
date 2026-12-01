@@ -176,6 +176,9 @@ function startSupabaseFunction(port, dohPort) {
 }
 
 const DNS_ANSWER_IP = [1, 2, 3, 4];
+// the JSON resolver answers this hostname with a Cloudflare IPv4, so a 443 stream takes the NAT64 path
+const CLOUDFLARE_HOST = 'cloudflare.test';
+const CLOUDFLARE_IPV4 = '104.16.1.1';
 
 /** Builds an A query for `name` with the given transaction id. */
 function dnsQuery(name, id) {
@@ -204,9 +207,22 @@ function dnsAnswer(query) {
 	return Buffer.concat([header, query.subarray(12, questionEnd), answer]);
 }
 
-/** Minimal DNS-over-HTTPS resolver (RFC 8484 POST), used instead of the real one in DNS checks. */
+/**
+ * Minimal DNS-over-HTTPS resolver: RFC 8484 POST for the UDP checks, JSON GET for the `A` lookups the
+ * 443/NAT64 path makes. The looked up names are recorded so a check can assert on them.
+ */
 function startDohServer() {
+	const aLookups = [];
 	const server = http.createServer((request, response) => {
+		const name = new URL(request.url ?? '/', 'http://127.0.0.1').searchParams.get('name');
+		if (request.method === 'GET' && name !== null) {
+			aLookups.push(name);
+			const data = name === CLOUDFLARE_HOST ? CLOUDFLARE_IPV4 : '1.2.3.4';
+			response.writeHead(200, { 'Content-Type': 'application/dns-json' });
+			response.end(JSON.stringify({ Answer: [{ name, type: 1, data }] }));
+			return;
+		}
+
 		const chunks = [];
 		request.on('data', (chunk) => chunks.push(chunk));
 		request.on('end', () => {
@@ -219,6 +235,7 @@ function startDohServer() {
 		server.listen(0, '127.0.0.1', () => {
 			resolve({
 				port: server.address().port,
+				aLookups: () => aLookups,
 				close: () => new Promise((done) => server.close(done)),
 			});
 		});
@@ -369,6 +386,26 @@ try {
 		stream.close();
 		connection.close();
 	});
+
+	if (!SUPABASE) {
+		await check('only 443 targets are resolved, cloudflare ones take the nat64 path', async () => {
+			const connection = await connectWisp(wsUrl, 2);
+			connections.push(connection);
+
+			const before = dohServer.aLookups().length;
+			await echo(connection, echoServer.port, Buffer.from('no-lookup'));
+			if (dohServer.aLookups().length !== before) {
+				throw new Error(`a non-443 stream was resolved: ${dohServer.aLookups().join(', ')}`);
+			}
+
+			const stream = connection.create_stream(CLOUDFLARE_HOST, 443);
+			stream.onmessage = () => {};
+			stream.onclose = () => {};
+			await waitFor(() => dohServer.aLookups().includes(CLOUDFLARE_HOST), 'an A lookup for the 443 target');
+			stream.close();
+			connection.close();
+		});
+	}
 
 	await check('udp streams to ports other than 53 are refused', async () => {
 		const connection = await connectWisp(wsUrl, 2);

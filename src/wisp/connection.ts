@@ -132,7 +132,7 @@ export class WispConnection {
 			const stream =
 				info.streamType === STREAM_TYPE.UDP
 					? new DnsStream(this, streamId, this.dohUrl)
-					: new WispStream(this, streamId, info.hostname, info.port);
+					: new WispStream(this, streamId, info.hostname, info.port, this.dohUrl);
 			this.streams.set(streamId, stream);
 			void stream.open();
 			return;
