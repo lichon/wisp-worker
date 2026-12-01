@@ -30,6 +30,10 @@ export const CLOSE_REASON = {
 	ClientError: 0x81,
 } as const;
 
+export const EXTENSION = {
+	UDP: 0x01,
+} as const;
+
 export const WISP_VERSION = 2;
 
 const text_decoder = new TextDecoder();
@@ -73,8 +77,21 @@ export function encodeClose(streamId: number, reason: number): Uint8Array {
 	return encode(PACKET_TYPE.CLOSE, streamId, new Uint8Array([reason]));
 }
 
-export function encodeInfo(major: number, minor: number): Uint8Array {
-	return encode(PACKET_TYPE.INFO, 0, new Uint8Array([major, minor]));
+export function encodeInfo(major: number, minor: number, extensions: Uint8Array = new Uint8Array(0)): Uint8Array {
+	const payload = new Uint8Array(2 + extensions.byteLength);
+	payload.set([major, minor], 0);
+	payload.set(extensions, 2);
+	return encode(PACKET_TYPE.INFO, 0, payload);
+}
+
+/** Encodes one extension: id, little-endian payload length, payload. */
+export function encodeExtension(id: number, payload: Uint8Array = new Uint8Array(0)): Uint8Array {
+	const bytes = new Uint8Array(5 + payload.byteLength);
+	const view = new DataView(bytes.buffer);
+	view.setUint8(0, id);
+	view.setUint32(1, payload.byteLength, true);
+	bytes.set(payload, 5);
+	return bytes;
 }
 
 export interface ConnectInfo {

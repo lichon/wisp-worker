@@ -5,12 +5,20 @@ import type { WispConnection } from './connection';
 // Number of DATA packets the client may have queued before it has to wait for a CONTINUE packet.
 export const SEND_BUFFER_SIZE = 128;
 
+/** Anything the connection can route client DATA packets into. */
+export interface Stream {
+	readonly streamId: number;
+	open(): Promise<void> | void;
+	push(data: Uint8Array): void;
+	destroy(): void;
+}
+
 /**
  * A single proxied TCP stream. Reads from the Workers socket are forwarded to the
  * websocket as DATA packets, DATA packets from the websocket are buffered and written
  * to the socket in order.
  */
-export class WispStream {
+export class WispStream implements Stream {
 	private socket: Socket | null = null;
 	private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 	private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;

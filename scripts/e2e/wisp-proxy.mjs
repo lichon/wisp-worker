@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // End-to-end check: run the server, dial a real TCP echo server through it with the
-// wisp-js client (v1 and v2), and assert on the proxied bytes.
+// wisp-js client (v1 and v2), send UDP/53 DNS queries, and assert on the proxied bytes.
 //
 //   node scripts/e2e/wisp-proxy.mjs              # the Cloudflare Worker, via `wrangler dev`
 //   node scripts/e2e/wisp-proxy.mjs --supabase   # the Supabase Edge Function, via `deno run`
@@ -129,11 +129,23 @@ function trackServer(child, port, label) {
 	return { child, ready, output: () => output };
 }
 
-function startWorker(port) {
+function startWorker(port, dohPort) {
+	// the local stub keeps the DNS checks off the network
 	return trackServer(
 		spawn(
 			process.execPath,
-			['node_modules/wrangler/bin/wrangler.js', 'dev', '--ip', '127.0.0.1', '--port', String(port), '--log-level', 'info'],
+			[
+				'node_modules/wrangler/bin/wrangler.js',
+				'dev',
+				'--ip',
+				'127.0.0.1',
+				'--port',
+				String(port),
+				'--var',
+				`DNS_DOH_URL:http://127.0.0.1:${dohPort}/dns-query`,
+				'--log-level',
+				'info',
+			],
 			{ stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, WRANGLER_SEND_METRICS: 'false', CI: '1' } },
 		),
 		port,
@@ -241,9 +253,9 @@ async function echo(connection, port, payload) {
 }
 
 const echoServer = await startEchoServer();
-const dohServer = SUPABASE ? await startDohServer() : null;
+const dohServer = await startDohServer();
 const serverPort = await freePort();
-const server = SUPABASE ? startSupabaseFunction(serverPort, dohServer.port) : startWorker(serverPort);
+const server = SUPABASE ? startSupabaseFunction(serverPort, dohServer.port) : startWorker(serverPort, dohServer.port);
 const wsUrl = `ws://127.0.0.1:${serverPort}/`;
 const connections = [];
 
@@ -337,43 +349,41 @@ try {
 		connection.close();
 	});
 
-	if (SUPABASE) {
-		await check('udp dns streams are answered over dns over https', async () => {
-			const connection = await connectWisp(wsUrl, 2);
-			connections.push(connection);
-			if (!connection.udp_enabled) throw new Error('server did not advertise the UDP extension');
+	await check('udp dns streams are answered over dns over https', async () => {
+		const connection = await connectWisp(wsUrl, 2);
+		connections.push(connection);
+		if (!connection.udp_enabled) throw new Error('server did not advertise the UDP extension');
 
-			const stream = connection.create_stream('1.1.1.1', 53, 'udp');
-			const reply = new Promise((resolve, reject) => {
-				stream.onmessage = (data) => resolve(Buffer.from(data));
-				stream.onclose = (reason) => reject(new Error(`stream closed (reason 0x${(reason ?? 0).toString(16)})`));
-			});
-			stream.send(dnsQuery('example.com', 0x1234));
-
-			const response = await reply;
-			if (response.readUInt16BE(0) !== 0x1234) throw new Error(`transaction id was not preserved: ${response.toString('hex')}`);
-			if ((response.readUInt16BE(2) & 0x8000) === 0) throw new Error('response is not a DNS answer');
-			if (response.readUInt16BE(6) !== 1) throw new Error('expected a single answer record');
-			if (!response.subarray(-4).equals(Buffer.from(DNS_ANSWER_IP))) throw new Error(`unexpected answer: ${response.toString('hex')}`);
-			stream.close();
-			connection.close();
+		const stream = connection.create_stream('1.1.1.1', 53, 'udp');
+		const reply = new Promise((resolve, reject) => {
+			stream.onmessage = (data) => resolve(Buffer.from(data));
+			stream.onclose = (reason) => reject(new Error(`stream closed (reason 0x${(reason ?? 0).toString(16)})`));
 		});
+		stream.send(dnsQuery('example.com', 0x1234));
 
-		await check('udp streams to ports other than 53 are refused', async () => {
-			const connection = await connectWisp(wsUrl, 2);
-			connections.push(connection);
-			const stream = connection.create_stream('1.1.1.1', 5353, 'udp');
-			const reason = await withTimeout(
-				new Promise((resolve) => {
-					stream.onclose = (value) => resolve(value);
-				}),
-				CHECK_TIMEOUT_MS,
-				'close packet for blocked udp stream',
-			);
-			if (reason !== 0x48) throw new Error(`expected HostBlocked (0x48), got 0x${Number(reason ?? 0).toString(16)}`);
-			connection.close();
-		});
-	}
+		const response = await reply;
+		if (response.readUInt16BE(0) !== 0x1234) throw new Error(`transaction id was not preserved: ${response.toString('hex')}`);
+		if ((response.readUInt16BE(2) & 0x8000) === 0) throw new Error('response is not a DNS answer');
+		if (response.readUInt16BE(6) !== 1) throw new Error('expected a single answer record');
+		if (!response.subarray(-4).equals(Buffer.from(DNS_ANSWER_IP))) throw new Error(`unexpected answer: ${response.toString('hex')}`);
+		stream.close();
+		connection.close();
+	});
+
+	await check('udp streams to ports other than 53 are refused', async () => {
+		const connection = await connectWisp(wsUrl, 2);
+		connections.push(connection);
+		const stream = connection.create_stream('1.1.1.1', 5353, 'udp');
+		const reason = await withTimeout(
+			new Promise((resolve) => {
+				stream.onclose = (value) => resolve(value);
+			}),
+			CHECK_TIMEOUT_MS,
+			'close packet for blocked udp stream',
+		);
+		if (reason !== 0x48) throw new Error(`expected HostBlocked (0x48), got 0x${Number(reason ?? 0).toString(16)}`);
+		connection.close();
+	});
 } catch (error) {
 	failures++;
 	console.error(`FAIL setup\n${error?.stack ?? error}`);
@@ -385,7 +395,7 @@ try {
 	}
 	killTree(server.child);
 	await echoServer.close();
-	await dohServer?.close();
+	await dohServer.close();
 
 	if (failures > 0) {
 		console.error(`\n--- server output ---\n${server.output()}`);

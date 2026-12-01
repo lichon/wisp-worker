@@ -7,7 +7,8 @@ API from `cloudflare:sockets`. The same server is also available as a Supabase E
 `supabase/functions/wisp/`, with `Deno.connect` in place of `connect()`.
 
 Every websocket connection multiplexes any number of TCP streams, each addressed by a client
-assigned stream ID, with the buffer/`CONTINUE` flow control from the protocol spec.
+assigned stream ID, with the buffer/`CONTINUE` flow control from the protocol spec. UDP streams are
+served for DNS only, relayed through DNS over HTTPS.
 
 ## Quick start
 
@@ -55,12 +56,8 @@ Differences from the Worker deployment:
   IP literals itself (`0x48`). Set `WISP_ALLOW_PRIVATE=1` to allow them, which local development
   and `npm run test:e2e:supabase` do. Names that resolve to a private address are not caught.
 - Ports `25`, `465` and `587` are refused (`0x48`); Deno Deploy blocks those anyway.
-- UDP is only served for DNS: the v2 `INFO` packet advertises the UDP extension, and a UDP `CONNECT`
-  to port `53` is relayed to a DNS over HTTPS resolver (RFC 8484 `POST`, one query per DATA packet)
-  instead of opening a socket. Any other UDP port is refused (`0x48`). `DNS_DOH_URL` selects the
-  resolver, defaulting to `https://cloudflare-dns.com/dns-query`; the `CONNECT` hostname is ignored
-  because no socket is dialed. Queries on a stream are answered in order, and the stream stays open
-  for more of them until the client closes it.
+- UDP is only served for DNS, relayed to DNS over HTTPS exactly like the worker (`DNS_DOH_URL`
+  selects the resolver, port `53` only, other UDP ports are refused).
 - `EdgeRuntime.waitUntil()` keeps the isolate alive while the socket is open, and the function is a
   declarative `export default { fetch }` so the edge runtime can register it.
 
@@ -72,15 +69,22 @@ Differences from the Worker deployment:
 | Wisp v2 (INFO handshake, extensions) | yes (`wisp-v2` subprotocol is echoed back)     |
 | CONNECT / DATA / CONTINUE / CLOSE    | yes, including the 128 packet send buffer      |
 | Server MOTD, password/key auth       | no                                             |
-| UDP streams                          | DNS only (UDP/53 over DoH) on the function      |
+| UDP streams                          | DNS only (UDP/53 over DoH)                     |
+
+UDP is only served for DNS. The v2 `INFO` packet advertises the UDP extension, and a UDP `CONNECT`
+to port `53` is relayed to a DNS over HTTPS resolver (RFC 8484 `POST`, one query per DATA packet)
+instead of opening a socket; the `CONNECT` hostname is ignored because no socket is dialed. Any other
+UDP port is refused (`0x48`). `DNS_DOH_URL` (set in `wrangler.jsonc`) selects the resolver, defaulting
+to `https://cloudflare-dns.com/dns-query`. Queries on a stream are answered in order, and the stream
+stays open for more of them until the client closes it.
 
 Endpoints must end with a trailing slash, any other path returns `404`. Plain HTTP requests get a
 short text response.
 
 ## Workers limitations that shape the implementation
 
-- `connect()` is TCP only, so the UDP extension is never advertised. UDP `CONNECT` packets are
-  rejected with close reason `0x48`.
+- `connect()` is TCP only and there are no UDP sockets, so UDP is served as DNS over HTTPS (see
+  above) and every other datagram service is refused with `0x48`.
 - DNS is resolved by the platform; there is no custom resolver or pre-connect IP filtering.
   Cloudflare already blocks private ranges, `localhost`, Cloudflare IPs and port `25`, which are
   surfaced as `0x48` (`HostBlocked`), other connect failures as `0x03` (`NetworkError`).
@@ -98,6 +102,7 @@ short text response.
 | `src/wisp/packets.ts`             | Packet encode/parse, close reasons, stream types                 |
 | `src/wisp/connection.ts`          | Handshake, packet routing, stream lifecycle                      |
 | `src/wisp/stream.ts`              | One TCP stream: `connect()`, reads to websocket, buffered writes |
+| `src/wisp/dns.ts`                 | UDP/53 streams relayed through DNS over HTTPS                    |
 | `supabase/functions/wisp/`        | The same server as a Supabase Edge Function (`Deno.connect`)     |
 | `supabase/functions/wisp/dns.ts`  | UDP/53 streams relayed through DNS over HTTPS                    |
 | `supabase/config.toml`            | Function config (`verify_jwt = false`)                           |

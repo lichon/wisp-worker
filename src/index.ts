@@ -3,7 +3,7 @@ import { WispConnection } from './wisp/connection';
 const WISP_V2_PROTOCOL = 'wisp-v2';
 
 export default {
-	async fetch(request: Request): Promise<Response> {
+	async fetch(request: Request, env: Env): Promise<Response> {
 		const url = new URL(request.url);
 
 		if ((request.headers.get('Upgrade') ?? '').toLowerCase() !== 'websocket') {
@@ -28,7 +28,7 @@ export default {
 		server.binaryType = 'arraybuffer';
 		server.accept();
 
-		new WispConnection(server, protocol === undefined ? 1 : 2).start();
+		new WispConnection(server, protocol === undefined ? 1 : 2, env.DNS_DOH_URL).start();
 
 		const headers = new Headers();
 		if (protocol !== undefined) headers.set('Sec-WebSocket-Protocol', protocol);

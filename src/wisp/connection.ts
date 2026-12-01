@@ -1,24 +1,29 @@
 import {
 	CLOSE_REASON,
+	EXTENSION,
 	PACKET_TYPE,
 	STREAM_TYPE,
 	WISP_VERSION,
 	encodeClose,
 	encodeContinue,
 	encodeData,
+	encodeExtension,
 	encodeInfo,
 	parseCloseReason,
 	parseConnect,
 	parsePacket,
 	type Packet,
 } from './packets';
-import { SEND_BUFFER_SIZE, WispStream } from './stream';
+import { SEND_BUFFER_SIZE, WispStream, type Stream } from './stream';
+import { DEFAULT_DOH_URL, DnsStream } from './dns';
 
 const HANDSHAKE_TIMEOUT_MS = 10_000;
+// the only UDP service a Worker can serve, relayed through DNS over HTTPS
+const DNS_PORT = 53;
 
 /** State for a single wisp websocket: handshake, packet routing and stream lifecycle. */
 export class WispConnection {
-	private readonly streams = new Map<number, WispStream>();
+	private readonly streams = new Map<number, Stream>();
 	private ready = false;
 	private closed = false;
 	private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -26,6 +31,7 @@ export class WispConnection {
 	constructor(
 		private readonly ws: WebSocket,
 		private readonly version: 1 | 2,
+		private readonly dohUrl: string = DEFAULT_DOH_URL,
 	) {}
 
 	start(): void {
@@ -34,7 +40,8 @@ export class WispConnection {
 		this.ws.addEventListener('error', () => this.cleanup());
 
 		if (this.version === 2) {
-			this.send(encodeInfo(WISP_VERSION, 0));
+			// UDP is only offered for DNS, but the client needs the extension to open any UDP stream
+			this.send(encodeInfo(WISP_VERSION, 0, encodeExtension(EXTENSION.UDP)));
 			// the client must answer the INFO packet with its own INFO packet
 			this.handshakeTimer = setTimeout(() => {
 				if (!this.ready) this.ws.close(1002, 'wisp handshake timeout');
@@ -122,7 +129,10 @@ export class WispConnection {
 				return;
 			}
 
-			const stream = new WispStream(this, streamId, info.hostname, info.port);
+			const stream =
+				info.streamType === STREAM_TYPE.UDP
+					? new DnsStream(this, streamId, this.dohUrl)
+					: new WispStream(this, streamId, info.hostname, info.port);
 			this.streams.set(streamId, stream);
 			void stream.open();
 			return;
@@ -167,9 +177,12 @@ export class WispConnection {
 
 /** Returns a close reason when the destination must not be dialed, otherwise null. */
 function blockedReason(streamType: number, hostname: string, port: number): number | null {
-	// Workers only provide TCP sockets, UDP streams cannot be served
-	if (streamType !== STREAM_TYPE.TCP) return CLOSE_REASON.HostBlocked;
 	if (port === 0 || hostname.length > 253) return CLOSE_REASON.InvalidInfo;
+	if (streamType === STREAM_TYPE.UDP) {
+		// DNS is the only datagram service here; it never dials the requested hostname
+		return port === DNS_PORT ? null : CLOSE_REASON.HostBlocked;
+	}
+	if (streamType !== STREAM_TYPE.TCP) return CLOSE_REASON.HostBlocked;
 	// Workers prohibit outbound connections on port 25
 	if (port === 25) return CLOSE_REASON.HostBlocked;
 	return null;
