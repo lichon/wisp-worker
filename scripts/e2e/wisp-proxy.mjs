@@ -102,6 +102,107 @@ function startEchoServer() {
 	});
 }
 
+/** TCP server that writes as fast as the peer accepts, used to back up the websocket queue. */
+function startFirehoseServer() {
+	const sockets = new Set();
+	let closed = 0;
+	const chunk = Buffer.alloc(1024 * 1024);
+	const server = net.createServer((socket) => {
+		sockets.add(socket);
+		const pump = () => {
+			while (!socket.destroyed && socket.write(chunk));
+		};
+		socket.on('drain', pump);
+		socket.on('error', () => {});
+		socket.on('close', () => {
+			sockets.delete(socket);
+			closed++;
+		});
+		pump();
+	});
+	return new Promise((resolve) => {
+		server.listen(0, '127.0.0.1', () => {
+			resolve({
+				port: server.address().port,
+				closedCount: () => closed,
+				close: () =>
+					new Promise((done) => {
+						for (const socket of sockets) socket.destroy();
+						server.close(done);
+					}),
+			});
+		});
+	});
+}
+
+/** Opens a wisp websocket and stops reading it, so everything the server sends backs up. */
+function openUnreadWebSocket(port) {
+	return new Promise((resolve, reject) => {
+		const socket = net.connect(port, '127.0.0.1');
+		socket.on('error', reject);
+		let received = Buffer.alloc(0);
+		const onData = (chunk) => {
+			received = Buffer.concat([received, chunk]);
+			const end = received.indexOf('\r\n\r\n');
+			if (end === -1) return;
+			socket.off('data', onData);
+			const head = received.subarray(0, end).toString('latin1');
+			if (!head.startsWith('HTTP/1.1 101')) {
+				socket.destroy();
+				reject(new Error(`unexpected upgrade response: ${head.split('\r\n')[0]}`));
+				return;
+			}
+			socket.pause();
+			resolve({ send: (frame) => socket.write(frame), destroy: () => socket.destroy() });
+		};
+		socket.on('data', onData);
+		// no subprotocol, so the server speaks wisp v1 and sends its first CONTINUE right away
+		socket.write(
+			`GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+				`Sec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+		);
+	});
+}
+
+/** One masked client-to-server websocket frame. */
+function maskedFrame(opcode, payload) {
+	const mask = crypto.randomBytes(4);
+	let header;
+	if (payload.length < 126) {
+		header = Buffer.from([0x80 | opcode, 0x80 | payload.length]);
+	} else if (payload.length < 65536) {
+		header = Buffer.alloc(4);
+		header[0] = 0x80 | opcode;
+		header[1] = 0x80 | 126;
+		header.writeUInt16BE(payload.length, 2);
+	} else {
+		header = Buffer.alloc(10);
+		header[0] = 0x80 | opcode;
+		header[1] = 0x80 | 127;
+		header.writeBigUInt64BE(BigInt(payload.length), 2);
+	}
+	const masked = Buffer.alloc(payload.length);
+	for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i & 3];
+	return Buffer.concat([header, mask, masked]);
+}
+
+/** A wisp CONNECT packet for a TCP stream. */
+function connectPacket(hostname, port, streamId = 1) {
+	const host = Buffer.from(hostname);
+	const payload = Buffer.alloc(3 + host.length);
+	payload[0] = 0x01; // TCP
+	payload.writeUInt16LE(port, 1);
+	host.copy(payload, 3);
+	return wispPacket(0x01, streamId, payload);
+}
+
+function wispPacket(type, streamId, payload) {
+	const packet = Buffer.alloc(5 + payload.length);
+	packet[0] = type;
+	packet.writeUInt32LE(streamId, 1);
+	payload.copy(packet, 5);
+	return packet;
+}
 function trackServer(child, port, label) {
 	let output = '';
 	child.stdout.on('data', (chunk) => {
@@ -143,6 +244,9 @@ function startWorker(port, dohPort) {
 				String(port),
 				'--var',
 				`DNS_DOH_URL:http://127.0.0.1:${dohPort}/dns-query`,
+				// short so the stall check below does not have to wait for the 30s default
+				'--var',
+				'WISP_STALL_TIMEOUT_MS:1000',
 				'--log-level',
 				'info',
 			],
@@ -167,6 +271,8 @@ function startSupabaseFunction(port, dohPort) {
 					WISP_ALLOW_PRIVATE: '1',
 					// the local stub keeps the DNS checks off the network
 					DNS_DOH_URL: `http://127.0.0.1:${dohPort}/dns-query`,
+					// short so the stall check below does not have to wait for the 30s default
+					WISP_STALL_TIMEOUT_MS: '1000',
 				},
 			},
 		),
@@ -270,6 +376,7 @@ async function echo(connection, port, payload) {
 }
 
 const echoServer = await startEchoServer();
+const firehose = await startFirehoseServer();
 const dohServer = await startDohServer();
 const serverPort = await freePort();
 const server = SUPABASE ? startSupabaseFunction(serverPort, dohServer.port) : startWorker(serverPort, dohServer.port);
@@ -421,6 +528,21 @@ try {
 		if (reason !== 0x48) throw new Error(`expected HostBlocked (0x48), got 0x${Number(reason ?? 0).toString(16)}`);
 		connection.close();
 	});
+
+	await check('a stream whose output the client never reads is dropped', async () => {
+		const before = firehose.closedCount();
+		const client = await openUnreadWebSocket(serverPort);
+		const started = Date.now();
+		try {
+			// nothing is ever read from this socket, so the firehose backs up the websocket queue
+			client.send(maskedFrame(0x02, connectPacket('127.0.0.1', firehose.port)));
+			await waitFor(() => firehose.closedCount() > before, 'the upstream socket of the stalled stream');
+		} finally {
+			client.destroy();
+		}
+		const elapsed = Date.now() - started;
+		if (elapsed < 500) throw new Error(`upstream closed after ${elapsed}ms, before the stall timeout could fire`);
+	});
 } catch (error) {
 	failures++;
 	console.error(`FAIL setup\n${error?.stack ?? error}`);
@@ -432,6 +554,7 @@ try {
 	}
 	killTree(server.child);
 	await echoServer.close();
+	await firehose.close();
 	await dohServer.close();
 
 	if (failures > 0) {

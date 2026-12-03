@@ -14,7 +14,7 @@ import {
 	parsePacket,
 	type Packet,
 } from './packets';
-import { SEND_BUFFER_SIZE, WispStream, type Stream } from './stream';
+import { DEFAULT_STALL_TIMEOUT_MS, SEND_BUFFER_SIZE, WispStream, type Stream } from './stream';
 import { DEFAULT_DOH_URL, DnsStream } from './dns';
 
 const HANDSHAKE_TIMEOUT_MS = 10_000;
@@ -32,7 +32,13 @@ export class WispConnection {
 		private readonly ws: WebSocket,
 		private readonly version: 1 | 2,
 		private readonly dohUrl: string = DEFAULT_DOH_URL,
+		readonly stallTimeoutMs: number = DEFAULT_STALL_TIMEOUT_MS,
 	) {}
+
+	/** Bytes queued for the client but not yet on the wire, the only backpressure signal available. */
+	bufferedAmount(): number {
+		return this.ws.bufferedAmount;
+	}
 
 	start(): void {
 		this.ws.addEventListener('message', (event) => this.onMessage(event));

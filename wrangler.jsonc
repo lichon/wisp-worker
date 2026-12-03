@@ -29,7 +29,11 @@
 	 * https://developers.cloudflare.com/workers/configuration/secrets/
 	 */
 	// resolver used for proxied UDP/53 (DNS) streams
-	"vars": { "DNS_DOH_URL": "https://cloudflare-dns.com/dns-query" }
+	"vars": {
+		"DNS_DOH_URL": "https://cloudflare-dns.com/dns-query",
+		// a client that leaves the websocket backlog untouched this long loses its streams
+		"WISP_STALL_TIMEOUT_MS": "3000"
+	}
 	/**
 	 * Static Assets
 	 * https://developers.cloudflare.com/workers/static-assets/binding/

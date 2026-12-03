@@ -1,6 +1,10 @@
 import { WispConnection } from './connection.ts';
+import { DEFAULT_STALL_TIMEOUT_MS } from './stream.ts';
 
 const WISP_V2_PROTOCOL = 'wisp-v2';
+
+// a client that leaves the websocket backlog untouched this long loses its streams
+const STALL_TIMEOUT_MS = Number(Deno.env.get('WISP_STALL_TIMEOUT_MS') ?? '');
 
 // set by the Supabase edge runtime, absent when the function is served by plain Deno
 const edgeRuntime = (globalThis as { EdgeRuntime?: { waitUntil(promise: Promise<unknown>): void } }).EdgeRuntime;
@@ -37,7 +41,11 @@ export default {
 		socket.addEventListener('error', () => resolveClosed());
 		edgeRuntime?.waitUntil(closed);
 
-		new WispConnection(socket, protocol === undefined ? 1 : 2).start();
+		new WispConnection(
+			socket,
+			protocol === undefined ? 1 : 2,
+			Number.isFinite(STALL_TIMEOUT_MS) && STALL_TIMEOUT_MS > 0 ? STALL_TIMEOUT_MS : DEFAULT_STALL_TIMEOUT_MS,
+		).start();
 
 		return response;
 	},

@@ -19,7 +19,7 @@ npm run dev                # http://localhost:8787
 npm run test:e2e           # real worker + real TCP echo server, via the wisp-js client
 npm run test:e2e:supabase  # same checks against the edge function, via `deno run`
 npm run deploy             # publish to Cloudflare (custom domain: wisp.ttysvc.cc)
-supabase functions deploy wisp   # publish the Supabase Edge Function
+supabase functions deploy wisp   # publish the wisp Edge Function
 ```
 
 The deployed endpoint is `wss://wisp.ttysvc.cc/` (configured as a custom domain route in
@@ -127,6 +127,23 @@ literals are dialed as they are, `connect()` accepts them.
 - Outbound socket count and websocket message size (32 MiB) are platform limits. The default limits
   allow only 6 simultaneous outbound connections on the Workers Free plan (1000 on Paid), which caps
   the number of concurrent wisp streams per isolate, not just per connection.
+
+## A client that stops reading
+
+Wisp has no flow control towards the client: `CONTINUE` only travels server to client, so a client
+never acknowledges DATA and the only signal that it is still consuming is the websocket backlog
+(`WebSocket.bufferedAmount`). A stream reads its upstream socket until that backlog passes 2 MiB and
+then pauses its reads, which closes the upstream TCP window instead of buffering without bound.
+Reading resumes once the backlog drops below 512 KiB. If the backlog does not shrink at all for
+`WISP_STALL_TIMEOUT_MS` (`3000` in `wrangler.jsonc`, `30000` when unset; the function reads the same
+variable from its environment), the stream is closed with `0x47` (`TransferTimeout`) and its socket
+released, so a client that stopped consuming cannot hold one of the isolate's outbound connections
+forever.
+
+The platform also caps the outgoing websocket queue: past it the socket is dropped with code `1006`,
+which reaches neither `close` handler with a reason. The 2 MiB high water mark keeps a stalled
+connection well below that, at the cost of no flow control when the client is slower than the
+upstream for a while.
 
 ## Layout
 

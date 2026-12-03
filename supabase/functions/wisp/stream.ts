@@ -5,6 +5,16 @@ import type { WispConnection } from './connection.ts';
 export const SEND_BUFFER_SIZE = 128;
 const READ_BUFFER_SIZE = 16 * 1024;
 
+// Wisp has no flow control towards the client (CONTINUE only travels server to client), so the
+// only signal that the client is keeping up is the websocket backlog. Above the high water mark the
+// upstream socket is not read, which closes its TCP window; reading resumes once it has drained to
+// the low water mark, so a paused stream is never limited to a single chunk per poll.
+const DOWNSTREAM_HIGH_WATER = 2 * 1024 * 1024;
+const DOWNSTREAM_LOW_WATER = 512 * 1024;
+const DOWNSTREAM_POLL_MS = 1;
+// A client that has not consumed a single byte for this long loses the stream, freeing its socket.
+export const DEFAULT_STALL_TIMEOUT_MS = 30_000;
+
 /** Anything the connection can route client DATA packets into. */
 export interface Stream {
 	readonly streamId: number;
@@ -81,11 +91,32 @@ export class WispStream implements Stream {
 				const size = await this.tcp!.read(buffer);
 				if (size === null) break;
 				if (size > 0) this.connection.sendData(this.streamId, buffer.slice(0, size));
+				if (!(await this.drained())) {
+					// the client stopped reading, drop the stream instead of holding onto the socket
+					this.connection.closeStream(this.streamId, CLOSE_REASON.TransferTimeout);
+					return;
+				}
 			}
 			this.connection.closeStream(this.streamId, CLOSE_REASON.Voluntary);
 		} catch {
 			this.connection.closeStream(this.streamId, CLOSE_REASON.NetworkError);
 		}
+	}
+
+	/** Waits for the client to consume the websocket backlog, false when it stopped reading. */
+	private async drained(): Promise<boolean> {
+		let queued = this.connection.bufferedAmount();
+		if (queued <= DOWNSTREAM_HIGH_WATER) return true;
+		let lastProgress = Date.now();
+		while (queued > DOWNSTREAM_LOW_WATER) {
+			if (this.closed) return false;
+			await new Promise((resolve) => setTimeout(resolve, DOWNSTREAM_POLL_MS));
+			const next = this.connection.bufferedAmount();
+			if (next < queued) lastProgress = Date.now();
+			queued = next;
+			if (Date.now() - lastProgress >= this.connection.stallTimeoutMs) return false;
+		}
+		return true;
 	}
 
 	private async writeLoop(): Promise<void> {
