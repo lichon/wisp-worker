@@ -18,6 +18,9 @@ export const NAT64_PREFIX = '2001:67c:2b0:db32::';
 const SLIP_DOMAIN = 'sslip.io';
 
 const NAT64_PORT = 443;
+
+/** Temporarily disabled when false: targets are dialed directly instead of through NAT64. */
+const NAT64_ENABLED: boolean = true;
 const RESOLVE_TIMEOUT_MS = 2_000;
 const RESOLVE_CACHE_TTL_MS = 5 * 60_000;
 const RESOLVE_CACHE_MAX_ENTRIES = 512;
@@ -53,7 +56,7 @@ export async function resolveDialTarget(hostname: string, port: number, dohUrl: 
 	const literal = literalHostname(hostname);
 	if (literal !== null) return literal;
 
-	if (port !== NAT64_PORT) return hostname;
+	if (!NAT64_ENABLED || port !== NAT64_PORT) return hostname;
 	const address = isCloudflareIPv4(hostname) ? hostname : await resolveIPv4(hostname, dohUrl);
 	if (address === null) return hostname;
 	return nat64Hostname(address) ?? hostname;

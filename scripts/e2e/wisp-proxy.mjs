@@ -19,6 +19,8 @@ const { ClientConnection } = client;
 const CHECK_TIMEOUT_MS = 10_000;
 const BOOT_TIMEOUT_MS = 45_000;
 const SUPABASE = process.argv.includes('--supabase');
+// keep in sync with NAT64_ENABLED in src/wisp/destination.ts
+const NAT64_ENABLED = true;
 
 let failures = 0;
 
@@ -494,7 +496,7 @@ try {
 		connection.close();
 	});
 
-	if (!SUPABASE) {
+	if (!SUPABASE && NAT64_ENABLED) {
 		await check('only 443 targets are resolved, cloudflare ones take the nat64 path', async () => {
 			const connection = await connectWisp(wsUrl, 2);
 			connections.push(connection);
