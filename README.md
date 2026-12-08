@@ -18,8 +18,11 @@ npm install
 npm run dev                # http://localhost:8787
 npm run test:e2e           # real worker + real TCP echo server, via the wisp-js client
 npm run test:e2e:supabase  # same checks against the edge function, via `deno run`
+npm run test:e2e:derp      # DERP relay checks against the edge function
+npm run test:e2e:derp:notify  # cross-isolate relay through pg_notify (needs a local Postgres)
 npm run deploy             # publish to Cloudflare (custom domain: wisp.ttysvc.cc)
 supabase functions deploy wisp   # publish the wisp Edge Function
+supabase functions deploy derp   # publish the DERP relay Edge Function
 ```
 
 The deployed endpoint is `wss://wisp.ttysvc.cc/` (configured as a custom domain route in
@@ -61,6 +64,160 @@ Differences from the Worker deployment:
   selects the resolver, port `53` only, other UDP ports are refused).
 - `EdgeRuntime.waitUntil()` keeps the isolate alive while the socket is open, and the function is a
   declarative `export default { fetch }` so the edge runtime can register it.
+
+## DERP relay (Supabase Edge Function)
+
+`supabase/functions/derp/` is a Tailscale [DERP](https://tailscale.com/kb/1232/derp-servers) relay
+served at `wss://<project-ref>.supabase.co/functions/v1/derp`. A DERP client reaches it with a plain
+websocket GET offering the `derp` subprotocol, then speaks the
+[DERP frame protocol](https://pkg.go.dev/tailscale.com/derp): `FrameServerKey`, the client's sealed
+`FrameClientInfo`, `FrameServerInfo`, then `FrameSendPacket`/`FrameRecvPacket` forwarding keyed by
+node public key, plus `FramePing`/`FramePong` and `FrameKeepAlive` from the server.
+
+There is no `/ts2021` endpoint here. That path is the control-plane protocol - a `POST` with
+`Upgrade: tailscale-control-protocol` that hijacks the TCP connection, runs a Noise IK handshake and
+then speaks h2c - and Deno cannot hijack a TCP connection, so no Supabase function can serve it
+whatever the route. `/derp` over a websocket is the one long-lived transport the platform gives a
+function, and Tailscale already speaks it.
+
+What the relay does and does not do:
+
+- Frames, node keys, `FramePeerGone` for unknown destinations (disco packets only, at most 3/s, like
+  `derpserver`), keepalives. No STUN, no mesh between relays (`FrameWatchConns`,
+  `FrameForwardPacket` and `FrameClosePeer` close the connection), no client verification, no rate
+  limiting of forwarded bytes.
+- The peer table lives in one isolate, so by default two clients can only reach each other when they
+  land on the same isolate. `DERP_BUS=notify` (see below) bridges isolates through `pg_notify`; a
+  Cloudflare Worker with a Durable Object is still the better home for a production relay.
+- The nacl boxes of the handshake are implemented in the function itself (X25519, HSalsa20,
+  XSalsa20, Poly1305) because Deno has no XSalsa20-Poly1305. Only two boxes per connection use it.
+- The server key is generated per isolate, or read from `DERP_PRIVATE_KEY` (64 hex characters). The
+  DERP map entry carries no key: clients learn it from `FrameServerKey` on each connection, so a key
+  that changes between isolates only costs the greeting round trip.
+- `DERP_KEEPALIVE_MS` (default `30000`) sets the keepalive interval; the e2e harness turns it down.
+  `EdgeRuntime.waitUntil()` keeps the isolate alive and the websocket idle timeout is disabled, but
+  the platform wall-clock limit still ends long-lived sockets, so clients reconnect.
+
+### Relaying across isolates with `pg_notify`
+
+`DERP_BUS=notify` makes an isolate publish what it holds and forward packets it cannot deliver
+locally through `pg_notify` on the `derp` channel. Nothing is stored: the packet itself rides inside
+the notification, so there is no table, no row and no replay (a notification is at most once and only
+reaches isolates that are already listening).
+
+```
+q|<isolate>|                     who is there? every other isolate answers with `o`
+o|<isolate>|<ms>|<hex,hex,...>   the node keys an isolate holds
+p|<isolate>|<src>|<dst>|<base64> one relayed packet
+```
+
+- `DERP_BUS_URL` (or `SUPABASE_DB_URL`, which Supabase injects) must be a **session-mode** Postgres
+  connection: `LISTEN` does not survive transaction pooling. Uses `npm:postgres`.
+- Ownership snapshots are broadcast on every connect/disconnect and refreshed every 10s; an entry
+  goes stale after 30s, and a fresh isolate asks for a snapshot (`q`) as soon as it connects. Until
+  an announcement arrives, a packet for an unknown key is answered with `FramePeerGone`, which is
+  what a DERP client expects and retries.
+- `pg_notify` payloads are capped at 8000 bytes, and the message carries two 64 character keys, so
+  the largest packet the bus can relay is ~5.1 KB. DERP itself allows 64 KiB and WireGuard data on
+  this path is at most the TUN MTU (1280 by default, ~1.35 KB once the 68 byte WireGuard header is
+  added). Peer path-MTU probes (`disco` pings of 8-9 KB, only when PMTUD is enabled) do not fit and
+  are dropped; they are dropped quietly rather than answered with `FramePeerGone`, because the peer
+  is there, the notification cap just cannot carry it.
+- Each isolate holds one Postgres connection while it has peers, and closes it 15s after the last
+  one leaves. Supabase's connection limit, not the relay, is what bounds the number of isolates.
+- `FrameServerInfo` carries an extra `isolate` field so `scripts/e2e/derp-notify.mjs` can prove two
+  clients are on different isolates; DERP clients ignore unknown JSON fields.
+- Cross-isolate relaying costs a database round trip per packet, so this is for bootstrapping and
+  low-throughput tails, not bulk data.
+- `LISTEN` is opened as soon as a websocket upgrade arrives, before the DERP handshake, and a peer
+  only announces itself once the subscription is live. An isolate that was just recycled therefore
+  receives the packets the other side is already retransmitting instead of missing them for the
+  length of a Postgres connect (measured: a reconnected peer gets the next bus packet in ~80ms).
+- A bus packet for a key this isolate does not hold means its ownership snapshot is stale, so the
+  isolate asks every other isolate to republish (`q`, at most once a second). The sender learns the
+  new owner and retries instead of the packet being lost until the 10s refresh.
+- `DERP_DEBUG=1` (`supabase secrets set DERP_DEBUG=1`) logs every bus decision, which is the only way
+  to see cross-isolate relaying in `supabase logs`: `bus: forwarded 21B a95cebfc -> 62a1468d` on the
+  sender, `bus: delivered 21B ... from iso-a` on the receiver, plus ownership snapshots and
+  "not on this isolate" drops. Off by default so relayed traffic does not cost a log line per packet.
+- `npm run test:e2e:derp:notify` boots two local instances against a **session-mode** Postgres in
+  `DERP_BUS_URL` (default `postgres://postgres@127.0.0.1:54329/postgres`); `--url <deployed>` runs
+  the same checks against a deployment instead, and proves the isolates differ through `isolate`.
+
+### Wiring a client to it
+
+`derphttp` always dials `https://<HostName>:<DERPPort>/derp`, and `tailcfg.DERPNode` has no path
+field, so a DERP map cannot name the `/functions/v1/derp` path. Supabase also serves each function on
+a shorter domain, `https://<project-ref>.functions.supabase.co/<function-slug>`, and with the function
+named `derp` that is exactly `https://<project-ref>.functions.supabase.co/derp` - the URL a DERP
+client already dials, no proxy required:
+
+```sh
+tailcat genkey --key=default --region=<project-ref>.functions.supabase.co
+```
+
+Anything else in front of the function has to map `/derp` onto the function (a Cloudflare Worker
+route on `derp.example.com`, say), after which a plain DERP map entry works too:
+
+```json
+{
+	"Regions": {
+		"900": {
+			"RegionID": 900,
+			"RegionCode": "supa",
+			"RegionName": "supabase relay",
+			"Nodes": [{ "Name": "900a", "RegionID": 900, "HostName": "derp.example.com", "DERPPort": 443 }]
+		}
+	}
+}
+```
+
+A region-ID tailcat address is only resolvable against a DERP map that carries that region, and the
+function serves one: `https://<project-ref>.functions.supabase.co/derp?derpmap=1` returns a map with
+region 1 pointing back at the function (`?stun=bilibili` swaps the STUN server). Without a map
+(`--derpmap-url`, `TAILCAT_DERPMAP_URL`) tailcat falls back to `https://tailcat.dev/derpmap.json` and
+fails with `no such region exists`.
+
+Public STUN alongside the relay needs one trick: `tailcat serve` keeps only the region's **first**
+node (`clearUnnecessaryRegionFields`), and a node has one `STUNPort`/`STUNTestIP`, so a second
+`STUNOnly` node is either ignored (relay first) or breaks DERP dialing (`no non-STUNOnly nodes`,
+STUN node first). Put the STUN server on the relay node with `STUNTestIP`, which netcheck resolves
+as an IP literal and the DERP dialer ignores:
+
+```json
+{ "Name": "1a", "RegionID": 1, "DERPPort": 443, "STUNPort": 3478,
+  "HostName": "<project-ref>.functions.supabase.co", "STUNTestIP": "106.12.251.52" }
+```
+
+That yields `netcheck: report: udp=true ... v4a=<public ip:port> derpdist=1v4:150ms` and
+`pong ... via DERP(1)`. `stun.cloudflare.com:3478` and `stun.chat.bilibili.com:3478` answer;
+`stun.miwifi.com` and `stun.hitv.com` did not respond from mainland China when this was written.
+Because tailcat truncates the region, the two working STUN servers cannot be combined in one map -
+pick one per run through the map URL the function serves; the local `supa-stun` wrapper probes them
+in order and passes the first that answers.
+
+`tailcat` always carries the fallback (`tailscale.com/feature/derpwebsocket`): its plain
+`Upgrade: DERP` attempt is refused - Cloudflare answers `400` at the edge - and it retries inside a
+websocket, which this function accepts. A stock `tailscaled` only does that when it was built with the
+`ts_debug_websockets` build tag, or when it is the
+[browser client](https://github.com/tailscale/tailscale/tree/main/cmd/tsconnect).
+
+Verified against the deployed function with tailcat v0.8.0 on Windows:
+
+```
+derphttp.Client.Connect: HTTP upgrade failed, retrying with websocket: ... 400 Bad Request (cloudflare)
+magicsock: derp-1 connected; connGen=1
+$ tailcat ping tc...
+pong in 100.42ms via DERP(1)
+$ printf 'hello over supabase derp
+' | tailcat tc...
+... new contact: peer=[...] usec=23503854 cached=false via=derp      # bootstrap through the relay
+... new contact: peer=[...] usec=23505763 cached=false via=direct    # then NAT traversal took over
+hello over supabase derp
+```
+
+`npm run test:e2e:derp` drives the function with DERP clients over websockets and checks the whole
+flow without tailcat.
 
 ## Protocol support
 
@@ -157,7 +314,11 @@ upstream for a while.
 | `src/wisp/dns.ts`                 | UDP/53 streams relayed through DNS over HTTPS                    |
 | `supabase/functions/wisp/`        | The same server as a Supabase Edge Function (`Deno.connect`)     |
 | `supabase/functions/wisp/dns.ts`  | UDP/53 streams relayed through DNS over HTTPS                    |
+| `supabase/functions/derp/`        | DERP relay Edge Function: frames, nacl box, relay, endpoint       |
 | `supabase/config.toml`            | Function config (`verify_jwt = false`)                           |
-| `scripts/e2e/serve-supabase.ts`   | Local `Deno.serve` entry used by the e2e harness                 |
+| `scripts/e2e/serve-supabase.ts`   | Local `Deno.serve` entry for both functions, used by the harness  |
 | `scripts/e2e/wisp-proxy.mjs`      | End-to-end checks against `wrangler dev` or the function         |
+| `scripts/e2e/derp-relay.mjs`      | End-to-end DERP relay checks over websockets                     |
+| `scripts/e2e/derp-client.mjs`     | DERP test client (tweetnacl boxes) shared by the harnesses       |
+| `scripts/e2e/derp-notify.mjs`     | Cross-isolate checks through the `pg_notify` bus                  |
 | `wrangler.jsonc`                  | Worker config, bindings, compatibility                           |
