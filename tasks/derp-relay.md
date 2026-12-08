@@ -47,7 +47,8 @@ the platform offers, and DERP already has a websocket mode.
 
 ## Cross-isolate bus: `DERP_BUS=notify`
 
-- [x] one file, `npm:postgres@4.2.0` for `LISTEN`/`NOTIFY` (session mode only, transaction pooling breaks it)
+- [x] one file, an in-file PostgreSQL wire client (startup + SCRAM-SHA-256, simple query,
+      `NotificationResponse`) for `LISTEN`/`NOTIFY` (session mode only, transaction pooling breaks it)
 - [x] `q`/`o`/`p` notifications: who-is-there, ownership snapshots, packet itself (no table, no rows)
 - [x] ownership refreshed every 10s, stale after 30s, republished on connect/disconnect
 - [x] connection opened on the first peer and closed 15s after the last one leaves
@@ -166,3 +167,61 @@ finishes) and a peer announces its ownership only after `start()` resolves (so n
 isolate that is not listening yet). The harness's `a reconnecting peer receives bus packets the moment
 it is back` check reconnects a client with the same node key and sends it a bus packet straight after
 the handshake: ~80ms, against a Postgres connect that used to happen after the peer registered.
+
+### PostgreSQL client
+
+The bus no longer imports `npm:postgres@4.2.0`: the function carries the wire protocol it needs, so the
+Supabase bundler has no npm module to resolve and no `deno.lock` entry to pin. `PgLink` opens one
+session-mode socket (`Deno.connect`, or `Deno.connectTls` for every host that is not plain by
+`sslmode`), authenticates with SCRAM-SHA-256 (PBKDF2/HMAC via WebCrypto, server signature verified),
+cleartext or trust, sends `listen "derp"` and then does `select pg_notify(...)` for every message,
+resolving each write on its `ReadyForQuery` so a dead link surfaces as a failed `send` instead of
+silence. `NotificationResponse` is dispatched to the bus parser unchanged. MD5 auth is not
+implemented (PostgreSQL deprecates it; Supabase roles are scram-sha-256).
+
+Verified against a real PostgreSQL 18: trust and scram-sha-256 URLs both pass
+`npm run test:e2e:derp:notify`, a wrong password logs `bus connection failed: ... password
+authentication failed` while the relay keeps working on that isolate, and terminating the bus backend
+logs `bus connection lost`, re-`LISTEN`s within 5s and packets cross isolates again afterwards.
+
+### TLS against the hosted endpoint (2026-12)
+
+The bus worked against a local PostgreSQL (no TLS) but never relayed a packet across isolates on the
+deployed function, while same-isolate relaying and `FrameServerInfo` looked healthy. `derp-notify.mjs
+--url <deployed>` failed with `the packet never crossed the bus`, and the `cc` diagnostic
+(`supabase/functions/cc`) reduced it to one line:
+
+```
+sslrequest tls (what the bus does)   ok   auth=0  listen ok  notify round-trip received
+implicit tls                         FAIL postgres closed the connection during startup
+```
+
+`Deno.connectTls` on `db.<ref>.supabase.co:5432` completes the TLS handshake and the server then hangs
+up before the startup packet is answered - Supabase's endpoint only speaks TLS after the `SSLRequest`
+upgrade libpq sends. `PgLink.open` now does that (`upgradeToTls`: 8 byte `SSLRequest`, expect `'S'`,
+`Deno.startTls`), and `npm run test:e2e:derp:notify -- --url <deployed>` passes all six checks.
+
+The deployed `cc` started failing with `ConnectionRefused (os error 111)` on
+`db.<ref>.supabase.co:5432` while the IPv6/IPv4 controls (`2606:4700:4700::1111:443`, `1.1.1.1:443`) and
+`derp`'s own bus connects kept working. The cause was a Supabase **network ban** on the edge egress
+address, which `supabase --experimental network-bans get` reports:
+
+```
+{"banned_ipv4_addresses":["2406:da18:dcc:9c0a:82f5:c091:7657:d3db"]}
+```
+
+That is the same IPv6 `cc` had reported as `local` while it still worked, and every connect from it is
+refused at the SYN (RST in ~93ms), which is why the failure looked isolate-local: `derp` only worked
+because its isolates egress from a different address. The ban is Supabase's own protection against
+repeated authentication failures - an early `cc` variant probed the pooler username
+(`postgres.<ref>`) with the direct connection's password and produced
+`password authentication failed` on every call. `cc` no longer tries alternate usernames, and
+`supabase --experimental network-bans remove --db-unban-ip <addr>` clears the ban; after it, the same
+request returns `ok: true` with `pid`, `database`, `version`, `now` and an unchanged pid after the idle
+hold.
+
+The reconnect loop in `cc` (`?attempts=&delay=&hold=`) is what made this visible: consecutive sessions, a
+`select` on each, and an idle-then-reconnect path proven by `npm run test:e2e:cc` against a stub server
+(drop on the second `Query`). A bus link that keeps being refused looks exactly like "relaying stopped
+working after a while", so when the relay goes quiet, `cc` and `network-bans` are the first two things to
+check.

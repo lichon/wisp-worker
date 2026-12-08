@@ -6,8 +6,6 @@
 // on the same isolate. `/ts2021` is not served here: it is the control-plane protocol (a POST that
 // hijacks the TCP connection, then Noise IK and h2c), which Deno cannot do.
 
-import postgres from 'npm:postgres@4.2.0';
-
 // --- NaCl box (X25519 + XSalsa20-Poly1305), which is what the handshake frames are sealed with ---
 //
 // Deno has no XSalsa20-Poly1305 and its WebCrypto X25519 is not available on every edge runtime, so
@@ -564,19 +562,365 @@ function fromBase64(text: string): Uint8Array {
 	return bytes;
 }
 
-function busSsl(url: string): false | 'require' {
+// --- Just enough PostgreSQL wire protocol for the bus: one session, LISTEN and NOTIFY ---
+//
+// The bus needs a long-lived session (transaction pooling drops LISTEN) and two statements, so rather
+// than `npm:postgres@4.2.0` this speaks that subset of the frontend protocol itself: startup with
+// SCRAM-SHA-256, cleartext or trust authentication, then the simple query protocol and
+// NotificationResponse. MD5 is not implemented: PostgreSQL deprecates it and Supabase roles use SCRAM.
+
+const PG_PROTOCOL = 196608;
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+function pgInt32(value: number): Uint8Array {
+	const bytes = new Uint8Array(4);
+	new DataView(bytes.buffer).setInt32(0, value);
+	return bytes;
+}
+
+function pgCString(value: string): Uint8Array {
+	return concat(utf8Encoder.encode(value), new Uint8Array(1));
+}
+
+/** A type byte, a length that counts itself but not the type, then the body. */
+function pgMessage(type: string, body: Uint8Array): Uint8Array {
+	return concat(utf8Encoder.encode(type), pgInt32(body.length + 4), body);
+}
+
+function pgReadCString(body: Uint8Array, offset: number): { value: string; next: number } {
+	const end = body.indexOf(0, offset);
+	return { value: utf8Decoder.decode(body.subarray(offset, end)), next: end + 1 };
+}
+
+/** ErrorResponse and NoticeResponse are tagged cstrings; the human text is the one tagged `M`. */
+function pgErrorText(body: Uint8Array): string {
+	let offset = 0;
+	while (offset < body.length && body[offset] !== 0) {
+		const code = String.fromCharCode(body[offset]);
+		const field = pgReadCString(body, offset + 1);
+		if (code === 'M') return field.value;
+		offset = field.next;
+	}
+	return 'unknown postgres error';
+}
+
+function quoteIdent(value: string): string {
+	return `"${value.replaceAll('"', '""')}"`;
+}
+
+function quoteLiteral(value: string): string {
+	return `'${value.replaceAll("'", "''")}'`;
+}
+
+/** WebCrypto only accepts an ArrayBuffer-backed view; a plain Uint8Array may be typed over a shared one. */
+function cryptoBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+	return new Uint8Array(bytes);
+}
+
+async function pbkdf2(password: string, salt: Uint8Array, iterations: number): Promise<Uint8Array> {
+	const key = await crypto.subtle.importKey('raw', utf8Encoder.encode(password), 'PBKDF2', false, ['deriveBits']);
+	const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: cryptoBytes(salt), iterations }, key, 256);
+	return new Uint8Array(bits);
+}
+
+async function hmacSha256(key: Uint8Array, message: Uint8Array): Promise<Uint8Array> {
+	const imported = await crypto.subtle.importKey('raw', cryptoBytes(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+	return new Uint8Array(await crypto.subtle.sign('HMAC', imported, cryptoBytes(message)));
+}
+
+function xor(left: Uint8Array, right: Uint8Array): Uint8Array {
+	const out = new Uint8Array(left.length);
+	for (let i = 0; i < left.length; i++) out[i] = left[i] ^ right[i];
+	return out;
+}
+
+type PgTarget = {
+	hostname: string;
+	port: number;
+	user: string;
+	database: string;
+	password: string | undefined;
+	tls: boolean;
+};
+
+/** postgres://user:password@host:port/database?sslmode=..., which is the form Supabase hands out. */
+function parseDatabaseUrl(url: string): PgTarget {
 	const parsed = new URL(url);
+	const local = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]';
 	const mode = parsed.searchParams.get('sslmode');
-	if (mode === 'disable' || mode === 'allow') return false;
-	if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]') return false;
-	return 'require';
+	const user = decodeURIComponent(parsed.username) || 'postgres';
+	return {
+		hostname: parsed.hostname.replace(/^\[(.*)\]$/, '$1'),
+		port: parsed.port === '' ? 5432 : Number(parsed.port),
+		user,
+		database: decodeURIComponent(parsed.pathname.slice(1)) || user,
+		password: parsed.password === '' ? undefined : decodeURIComponent(parsed.password),
+		tls: mode !== 'disable' && mode !== 'allow' && (mode !== null || !local),
+	};
+}
+
+/** PostgreSQL's SSLRequest message: length 8, code 80877103. */
+const SSL_REQUEST = new Uint8Array([0, 0, 0, 8, 4, 210, 22, 47]);
+const SSL_REQUEST_ACCEPTED = 0x53; // 'S'
+
+/**
+ * TLS the way libpq negotiates it: SSLRequest on the plaintext socket, then the connection is
+ * upgraded. Supabase's database endpoint accepts an implicit TLS handshake and then hangs up
+ * during startup, so `Deno.connectTls` on its own never gets a session.
+ */
+async function upgradeToTls(target: PgTarget): Promise<Deno.Conn> {
+	const tcp = await Deno.connect({ hostname: target.hostname, port: target.port });
+	try {
+		let offset = 0;
+		while (offset < SSL_REQUEST.length) offset += await tcp.write(SSL_REQUEST.subarray(offset));
+		const answer = new Uint8Array(1);
+		if ((await tcp.read(answer)) === null) throw new Error('postgres closed the socket on SSLRequest');
+		if (answer[0] !== SSL_REQUEST_ACCEPTED) throw new Error(`postgres refused TLS: 0x${answer[0].toString(16)}`);
+		return await Deno.startTls(tcp, { hostname: target.hostname });
+	} catch (error) {
+		try {
+			tcp.close();
+		} catch {
+			// already closed
+		}
+		throw error;
+	}
+}
+
+type PgLinkOptions = {
+	channel: string;
+	applicationName: string;
+	onNotification: (payload: string) => void;
+	/** Called when the socket drops by itself; an explicit `close()` does not call it. */
+	onClose: (error: unknown) => void;
+};
+
+/** One session-mode connection that LISTENs on a channel and NOTIFYs on the same socket. */
+class PgLink {
+	private buffered: Uint8Array = new Uint8Array(0);
+	private pending: { resolve: () => void; reject: (error: Error) => void }[] = [];
+	private failure: Error | undefined;
+	private closed = false;
+
+	private constructor(
+		private readonly conn: Deno.Conn,
+		private readonly options: PgLinkOptions,
+	) {}
+
+	/** Connects, authenticates and LISTENs, so a link that resolves is already receiving. */
+	static async open(url: string, options: PgLinkOptions): Promise<PgLink> {
+		const target = parseDatabaseUrl(url);
+		const conn = target.tls
+			? await upgradeToTls(target)
+			: await Deno.connect({ hostname: target.hostname, port: target.port });
+		const link = new PgLink(conn, options);
+		try {
+			await link.startup(target);
+			// the read loop has to own the socket before the first query, or its answer is never read
+			void link.readLoop();
+			await link.query(`listen ${quoteIdent(options.channel)}`);
+		} catch (error) {
+			await link.close();
+			throw error;
+		}
+		return link;
+	}
+
+	async notify(payload: string): Promise<void> {
+		await this.query(`select pg_notify(${quoteLiteral(this.options.channel)}, ${quoteLiteral(payload)})`);
+	}
+
+	/** Sends Terminate and drops the socket; the read loop then ends without reporting an error. */
+	async close(): Promise<void> {
+		if (this.closed) return;
+		this.closed = true;
+		this.drain(new Error('postgres connection closed'));
+		try {
+			await this.write(pgMessage('X', new Uint8Array(0)));
+		} catch {
+			// the socket is already gone
+		}
+		try {
+			this.conn.close();
+		} catch {
+			// already closed
+		}
+	}
+
+	private async startup(target: PgTarget): Promise<void> {
+		const parameters = [
+			['user', target.user],
+			['database', target.database],
+			['application_name', this.options.applicationName],
+			['client_encoding', 'UTF8'],
+		];
+		const body = concat(
+			pgInt32(PG_PROTOCOL),
+			...parameters.map(([key, value]) => concat(pgCString(key), pgCString(value))),
+			new Uint8Array(1),
+		);
+		await this.write(concat(pgInt32(body.length + 4), body));
+
+		let firstBare: string | undefined;
+		let serverKey: Uint8Array | undefined;
+		let authMessage: Uint8Array | undefined;
+
+		for (;;) {
+			const message = await this.readMessage();
+			if (message === null) throw new Error('postgres closed the connection during startup');
+			if (message.type === 'E') throw new Error(pgErrorText(message.body));
+			if (message.type === 'Z') return;
+			if (message.type !== 'R') continue;
+
+			const code = new DataView(message.body.buffer, message.body.byteOffset, message.body.byteLength).getInt32(0);
+			if (code === 0) continue;
+			if ((code === 3 || code === 10) && target.password === undefined) throw new Error('postgres asked for a password and the url has none');
+
+			if (code === 3) {
+				// cleartext, which every hosted database only accepts over TLS
+				await this.write(pgMessage('p', pgCString(target.password ?? '')));
+				continue;
+			}
+
+			if (code === 10) {
+				// choose SCRAM-SHA-256, never -PLUS: channel binding needs the server certificate
+				firstBare = `n=,r=${toBase64(crypto.getRandomValues(new Uint8Array(18)))}`;
+				const initial = utf8Encoder.encode(`n,,${firstBare}`);
+				await this.write(pgMessage('p', concat(pgCString('SCRAM-SHA-256'), pgInt32(initial.length), initial)));
+				continue;
+			}
+
+			if (code === 11) {
+				if (firstBare === undefined) throw new Error('postgres continued a SCRAM exchange that never started');
+				const serverFirst = utf8Decoder.decode(message.body.subarray(4));
+				const fields = new Map(serverFirst.split(',').map((field) => [field.slice(0, 1), field.slice(2)]));
+				const salted = await pbkdf2(target.password ?? '', fromBase64(fields.get('s') ?? ''), Number(fields.get('i')));
+				const finalBare = `c=biws,r=${fields.get('r') ?? ''}`;
+				authMessage = utf8Encoder.encode(`${firstBare},${serverFirst},${finalBare}`);
+				const clientKey = await hmacSha256(salted, utf8Encoder.encode('Client Key'));
+				const storedKey = new Uint8Array(await crypto.subtle.digest('SHA-256', cryptoBytes(clientKey)));
+				const proof = xor(clientKey, await hmacSha256(storedKey, authMessage));
+				serverKey = await hmacSha256(salted, utf8Encoder.encode('Server Key'));
+				await this.write(pgMessage('p', utf8Encoder.encode(`${finalBare},p=${toBase64(proof)}`)));
+				continue;
+			}
+
+			if (code === 12) {
+				// the server proves it knows the password too, so a middlebox cannot fake the startup
+				if (serverKey === undefined || authMessage === undefined) throw new Error('postgres ended a SCRAM exchange that never started');
+				const signature = `v=${toBase64(await hmacSha256(serverKey, authMessage))}`;
+				if (utf8Decoder.decode(message.body.subarray(4)) !== signature) throw new Error('postgres proved the wrong SCRAM signature');
+				continue;
+			}
+
+			throw new Error(`postgres authentication code ${code} is not supported`);
+		}
+	}
+
+	/** Runs one statement with the simple query protocol and waits for its ReadyForQuery. */
+	private async query(sql: string): Promise<void> {
+		if (this.closed) throw new Error('postgres connection is closed');
+		let entry!: { resolve: () => void; reject: (error: Error) => void };
+		const done = new Promise<void>((resolve, reject) => {
+			this.pending.push((entry = { resolve, reject }));
+		});
+		try {
+			await this.write(pgMessage('Q', pgCString(sql)));
+		} catch (error) {
+			this.pending.splice(this.pending.indexOf(entry), 1);
+			throw error;
+		}
+		await done;
+	}
+
+	private async readLoop(): Promise<void> {
+		try {
+			for (;;) {
+				const message = await this.readMessage();
+				if (message === null) throw new Error('postgres closed the connection');
+				this.handle(message);
+			}
+		} catch (error) {
+			this.fail(error);
+		}
+	}
+
+	private handle(message: { type: string; body: Uint8Array }): void {
+		if (message.type === 'A') {
+			// NotificationResponse: pid, channel, payload
+			const channel = pgReadCString(message.body, 4);
+			const payload = pgReadCString(message.body, channel.next);
+			this.options.onNotification(payload.value);
+			return;
+		}
+		if (message.type === 'E') {
+			this.failure = new Error(pgErrorText(message.body));
+			return;
+		}
+		if (message.type !== 'Z') return; // notices, parameter status and command tags carry nothing here
+		const failure = this.failure;
+		this.failure = undefined;
+		const pending = this.pending.shift();
+		if (pending === undefined) return;
+		if (failure === undefined) pending.resolve();
+		else pending.reject(failure);
+	}
+
+	private fail(error: unknown): void {
+		this.drain(error instanceof Error ? error : new Error(String(error)));
+		if (this.closed) return;
+		this.closed = true;
+		try {
+			this.conn.close();
+		} catch {
+			// already closed
+		}
+		this.options.onClose(error);
+	}
+
+	private drain(error: Error): void {
+		for (const pending of this.pending.splice(0)) pending.reject(error);
+	}
+
+	private async readMessage(): Promise<{ type: string; body: Uint8Array } | null> {
+		const header = await this.readExact(5);
+		if (header === null) return null;
+		const length = new DataView(header.buffer, header.byteOffset, header.byteLength).getInt32(1) - 4;
+		const body = await this.readExact(length);
+		if (body === null) throw new Error('postgres closed the connection mid message');
+		return { type: String.fromCharCode(header[0]), body };
+	}
+
+	/** null means the peer closed the socket cleanly between messages. */
+	private async readExact(length: number): Promise<Uint8Array | null> {
+		while (this.buffered.length < length) {
+			const chunk = new Uint8Array(16 * 1024);
+			const read = await this.conn.read(chunk);
+			if (read === null) {
+				if (this.buffered.length === 0) return null;
+				throw new Error('postgres closed the connection mid message');
+			}
+			this.buffered = concat(this.buffered, chunk.subarray(0, read));
+		}
+		const out = this.buffered.slice(0, length);
+		this.buffered = this.buffered.slice(length);
+		return out;
+	}
+
+	private async write(bytes: Uint8Array): Promise<void> {
+		let offset = 0;
+		while (offset < bytes.length) offset += await this.conn.write(bytes.subarray(offset));
+	}
 }
 
 class NotifyBus {
-	private sql: ReturnType<typeof postgres> | undefined;
+	private link: PgLink | undefined;
 	private listening: Promise<boolean> | undefined;
 	private refresh: ReturnType<typeof setInterval> | undefined;
 	private idle: ReturnType<typeof setTimeout> | undefined;
+	private retry: ReturnType<typeof setTimeout> | undefined;
 	private ready = false;
 	private retryAt = 0;
 	private askedAt = 0;
@@ -645,17 +989,13 @@ class NotifyBus {
 			return false;
 		}
 		try {
-			this.sql = postgres(url, {
-				// the listening connection is long-lived and must not be multiplexed away
-				max: 1,
-				idle_timeout: 0,
-				connect_timeout: 10,
-				prepare: false,
-				ssl: busSsl(url),
-				onnotice: () => {},
-				connection: { application_name: `derp-${ISOLATE.slice(0, 8)}` },
+			// a session-mode connection, not a pool: LISTEN lives as long as the socket
+			this.link = await PgLink.open(url, {
+				channel: BUS_CHANNEL,
+				applicationName: `derp-${ISOLATE.slice(0, 8)}`,
+				onNotification: (payload) => this.onNotification(payload),
+				onClose: (error) => this.onLinkClosed(error),
 			});
-			await this.sql.listen(BUS_CHANNEL, (payload: string) => this.onNotification(payload));
 			this.ready = true;
 			this.retryAt = 0;
 			debug(`bus: listening on ${BUS_CHANNEL}`);
@@ -670,8 +1010,30 @@ class NotifyBus {
 			this.listening = undefined;
 			this.retryAt = Date.now() + BUS_RETRY_MS;
 			await this.stop();
+			this.scheduleRetry();
 			return false;
 		}
+	}
+
+	/** The socket died while the isolate still holds peers: reconnect instead of relaying into a hole. */
+	private onLinkClosed(error: unknown): void {
+		console.warn(`derp: bus connection lost: ${describe(error)}`);
+		this.link = undefined;
+		this.ready = false;
+		this.listening = undefined;
+		this.retryAt = Date.now() + BUS_RETRY_MS;
+		if (this.refresh !== undefined) clearInterval(this.refresh);
+		this.refresh = undefined;
+		this.scheduleRetry();
+	}
+
+	private scheduleRetry(): void {
+		if (this.retry !== undefined || peers.size === 0) return;
+		this.retry = setTimeout(() => {
+			this.retry = undefined;
+			// announce, not start: the other isolates must learn our keys again after a reconnect
+			if (peers.size > 0) this.announce();
+		}, BUS_RETRY_MS);
 	}
 
 	private async publishOwnership(): Promise<void> {
@@ -682,15 +1044,17 @@ class NotifyBus {
 	}
 
 	private async send(notification: string): Promise<boolean> {
-		if (!this.ready || this.sql === undefined) return false;
+		if (!this.ready || this.link === undefined) return false;
 		try {
-			await this.sql.notify(BUS_CHANNEL, notification);
+			await this.link.notify(notification);
 			return true;
 		} catch (error) {
 			console.warn(`derp: bus notify failed: ${describe(error)}`);
 			this.ready = false;
 			this.listening = undefined;
 			this.retryAt = Date.now() + BUS_RETRY_MS;
+			await this.stop();
+			this.scheduleRetry();
 			return false;
 		}
 	}
@@ -732,11 +1096,13 @@ class NotifyBus {
 		this.refresh = undefined;
 		clearTimeout(this.idle);
 		this.idle = undefined;
-		const sql = this.sql;
-		this.sql = undefined;
+		clearTimeout(this.retry);
+		this.retry = undefined;
+		const link = this.link;
+		this.link = undefined;
 		this.ready = false;
 		this.listening = undefined;
-		if (sql !== undefined) await sql.end({ timeout: 1 }).catch(() => {});
+		if (link !== undefined) await link.close();
 	}
 }
 
@@ -746,56 +1112,12 @@ const bus = BUS_ENABLED ? new NotifyBus() : undefined;
 
 const DERP_PROTOCOL = 'derp';
 
-// Public STUN servers a client may ask for with ?stun=. tailcat keeps only the region's first node
-// and a node has one STUNTestIP, so a map can only name one of them.
-const STUN_SERVERS: Record<string, string> = {
-	cloudflare: '162.159.207.0',
-	bilibili: '106.12.251.52',
-};
-
-/** The short functions domain serves `/<slug>`, which is the `/derp` path a DERP client dials. */
-function relayHost(request: Request): string {
-	const host = new URL(request.url).hostname;
-	if (host.endsWith('.functions.supabase.co') || !host.endsWith('.supabase.co')) return host;
-	return host.replace(/\.supabase\.co$/, '.functions.supabase.co');
-}
-
-/** A one region DERP map pointing at this deployment, so a region-1 tailcat address resolves. */
-function derpMap(request: Request, stun: string | null): Response {
-	const stunName = stun !== null && stun in STUN_SERVERS ? stun : Object.keys(STUN_SERVERS)[0];
-	const map = {
-		Regions: {
-			1: {
-				RegionID: 1,
-				RegionCode: 'supa',
-				RegionName: `supabase relay + ${stunName} stun`,
-				Nodes: [
-					{
-						Name: '1a',
-						RegionID: 1,
-						HostName: relayHost(request),
-						DERPPort: 443,
-						STUNPort: 3478,
-						STUNTestIP: STUN_SERVERS[stunName],
-					},
-				],
-			},
-		},
-		StunCandidates: Object.entries(STUN_SERVERS).map(([name, ip]) => ({ Name: name, STUNTestIP: ip, STUNPort: 3478 })),
-	};
-	return new Response(`${JSON.stringify(map, null, '\t')}\n`, {
-		headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
-	});
-}
-
 // set by the Supabase edge runtime, absent when the function is served by plain Deno
 const edgeRuntime = (globalThis as { EdgeRuntime?: { waitUntil(promise: Promise<unknown>): void } }).EdgeRuntime;
 
 export default {
 	fetch(request: Request): Response {
 		if ((request.headers.get('Upgrade') ?? '').toLowerCase() !== 'websocket') {
-			const url = new URL(request.url);
-			if (url.searchParams.has('derpmap')) return derpMap(request, url.searchParams.get('stun'));
 			return new Response('derp server - connect with a DERP client over a websocket\n', {
 				headers: { 'Content-Type': 'text/plain; charset=utf-8' },
 			});

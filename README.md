@@ -112,7 +112,15 @@ p|<isolate>|<src>|<dst>|<base64> one relayed packet
 ```
 
 - `DERP_BUS_URL` (or `SUPABASE_DB_URL`, which Supabase injects) must be a **session-mode** Postgres
-  connection: `LISTEN` does not survive transaction pooling. Uses `npm:postgres`.
+  connection: `LISTEN` does not survive transaction pooling. The function carries its own minimal
+  wire-protocol client (SCRAM-SHA-256 or cleartext auth, `sslmode`, `LISTEN`/`pg_notify`), so it has
+  no npm dependency to bundle.
+- TLS is negotiated the way libpq does it: `SSLRequest` on the plaintext socket, then the connection
+  is upgraded with `Deno.startTls`. Implicit TLS (`Deno.connectTls`) is *not* accepted by Supabase's
+  database endpoint - it completes the handshake and then hangs up during startup, so every bus link
+  failed until this was noticed.
+- A dropped database connection is re-established every 5s while the isolate still holds peers, and
+  the link re-`LISTEN`s before it announces again, so a reconnect does not lose notifications.
 - Ownership snapshots are broadcast on every connect/disconnect and refreshed every 10s; an entry
   goes stale after 30s, and a fresh isolate asks for a snapshot (`q`) as soon as it connects. Until
   an announcement arrives, a packet for an unknown key is answered with `FramePeerGone`, which is
