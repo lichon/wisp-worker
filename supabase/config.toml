@@ -7,3 +7,7 @@ verify_jwt = false
 # DERP clients cannot send an Authorization header on the websocket upgrade either
 [functions.derp]
 verify_jwt = false
+
+# diagnostic function, called with a bare curl
+[functions.cc]
+verify_jwt = false

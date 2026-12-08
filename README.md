@@ -21,6 +21,7 @@ npm run test:e2e:supabase  # same checks against the edge function, via `deno ru
 npm run test:e2e:derp      # DERP relay checks against the edge function
 npm run test:e2e:derp:notify  # cross-isolate relay through pg_notify (needs a local Postgres)
 npm run test:e2e:derpmap   # the worker's /derpmap.json route
+npm run test:e2e:cc       # the cc diagnostic: postgres select + reconnect, stub server
 npm run deploy             # publish to Cloudflare (custom domain: wisp.ttysvc.cc)
 supabase functions deploy wisp   # publish the wisp Edge Function
 supabase functions deploy derp   # publish the DERP relay Edge Function
@@ -119,7 +120,7 @@ p|<isolate>|<src>|<dst>|<base64> one relayed packet
 - TLS is negotiated the way libpq does it: `SSLRequest` on the plaintext socket, then the connection
   is upgraded with `Deno.startTls`. Implicit TLS (`Deno.connectTls`) is *not* accepted by Supabase's
   database endpoint - it completes the handshake and then hangs up during startup, so every bus link
-  failed until this was noticed.
+  failed until this was noticed. `supabase/functions/cc` exists to check exactly this.
 - A dropped database connection is re-established every 5s while the isolate still holds peers, and
   the link re-`LISTEN`s before it announces again, so a reconnect does not lose notifications.
 - Ownership snapshots are broadcast on every connect/disconnect and refreshed every 10s; an entry
@@ -341,11 +342,13 @@ upstream for a while.
 | `supabase/functions/wisp/`        | The same server as a Supabase Edge Function (`Deno.connect`)     |
 | `supabase/functions/wisp/dns.ts`  | UDP/53 streams relayed through DNS over HTTPS                    |
 | `supabase/functions/derp/`        | DERP relay Edge Function: frames, nacl box, relay, endpoint       |
+| `supabase/functions/cc/`          | Diagnostic: postgres session, `select`, reconnect loop           |
 | `supabase/config.toml`            | Function config (`verify_jwt = false`)                           |
 | `scripts/e2e/serve-supabase.ts`   | Local `Deno.serve` entry for both functions, used by the harness  |
 | `scripts/e2e/wisp-proxy.mjs`      | End-to-end checks against `wrangler dev` or the function         |
 | `scripts/e2e/derp-relay.mjs`      | End-to-end DERP relay checks over websockets                     |
 | `scripts/e2e/derp-client.mjs`     | DERP test client (tweetnacl boxes) shared by the harnesses       |
 | `scripts/e2e/derp-notify.mjs`     | Cross-isolate checks through the `pg_notify` bus                  |
+| `scripts/e2e/cc-probe.mjs`        | Checks the `cc` diagnostic against a stub postgres                |
 | `scripts/e2e/derpmap.mjs`         | Checks for the worker's `/derpmap.json` route                     |
 | `wrangler.jsonc`                  | Worker config, bindings, compatibility                           |
