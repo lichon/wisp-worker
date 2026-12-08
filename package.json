@@ -11,7 +11,8 @@
     "test:e2e": "node scripts/e2e/wisp-proxy.mjs",
     "test:e2e:supabase": "node scripts/e2e/wisp-proxy.mjs --supabase",
     "test:e2e:derp": "node scripts/e2e/derp-relay.mjs",
-    "test:e2e:derp:notify": "node scripts/e2e/derp-notify.mjs"
+    "test:e2e:derp:notify": "node scripts/e2e/derp-notify.mjs",
+    "test:e2e:derpmap": "node scripts/e2e/derpmap.mjs"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.4.3",

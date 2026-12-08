@@ -68,18 +68,6 @@ try {
 			throw new Error(`status ${response.status}, body ${JSON.stringify(body)}`);
 	});
 
-	await check('the derp map endpoint describes this deployment', async () => {
-		const response = await fetch(`${httpUrl}?derpmap=1`);
-		if (!(response.headers.get('content-type') ?? '').includes('json')) throw new Error('map is not JSON');
-		const map = await response.json();
-		const node = map.Regions['1'].Nodes[0];
-		if (node.HostName !== new URL(httpUrl).hostname) throw new Error(`map host ${node.HostName}`);
-		if (node.DERPPort !== 443 || node.STUNPort !== 3478) throw new Error(`map ports ${node.DERPPort}/${node.STUNPort}`);
-		if (typeof node.STUNTestIP !== 'string') throw new Error('map has no STUNTestIP');
-		const bilibili = await (await fetch(`${httpUrl}?derpmap=1&stun=bilibili`)).json();
-		if (bilibili.Regions['1'].Nodes[0].STUNTestIP === node.STUNTestIP) throw new Error('?stun= did not change the STUN server');
-	});
-
 	await check('handshake negotiates the derp subprotocol and unlocks FrameServerInfo', async () => {
 		const client = await connect();
 		if (client.ws.protocol !== 'derp') throw new Error(`subprotocol ${JSON.stringify(client.ws.protocol)}`);

@@ -20,6 +20,7 @@ npm run test:e2e           # real worker + real TCP echo server, via the wisp-js
 npm run test:e2e:supabase  # same checks against the edge function, via `deno run`
 npm run test:e2e:derp      # DERP relay checks against the edge function
 npm run test:e2e:derp:notify  # cross-isolate relay through pg_notify (needs a local Postgres)
+npm run test:e2e:derpmap   # the worker's /derpmap.json route
 npm run deploy             # publish to Cloudflare (custom domain: wisp.ttysvc.cc)
 supabase functions deploy wisp   # publish the wisp Edge Function
 supabase functions deploy derp   # publish the DERP relay Edge Function
@@ -181,8 +182,8 @@ route on `derp.example.com`, say), after which a plain DERP map entry works too:
 ```
 
 A region-ID tailcat address is only resolvable against a DERP map that carries that region, and the
-function serves one: `https://<project-ref>.functions.supabase.co/derp?derpmap=1` returns a map with
-region 1 pointing back at the function (`?stun=bilibili` swaps the STUN server). Without a map
+worker serves one at `https://wisp.ttysvc.cc/derpmap.json`, with region 1 pointing at the function
+(`?stun=cloudflare` picks the STUN server, bilibili is the default). Without a map
 (`--derpmap-url`, `TAILCAT_DERPMAP_URL`) tailcat falls back to `https://tailcat.dev/derpmap.json` and
 fails with `no such region exists`.
 
@@ -226,6 +227,23 @@ hello over supabase derp
 
 `npm run test:e2e:derp` drives the function with DERP clients over websockets and checks the whole
 flow without tailcat.
+
+## DERP map for the browser demo
+
+The worker serves a DERP map at `https://wisp.ttysvc.cc/derpmap.json`, built in `src/index.ts`
+(`DERP_REGIONS`) and with the CORS headers that header-based cross-origin fetch needs. The function
+serves no map of its own, so the regions a client sees are the worker's list. The tailcat browser
+demo can then load it:
+
+```
+https://tailscale.github.io/tailcat/?derpmap=https://wisp.ttysvc.cc/derpmap.json
+```
+
+That page is the js/wasm build of tailcat, so every connection it makes is DERP-only (browsers have
+no UDP for STUN or hole punching) and it speaks DERP inside a websocket, which is the shape the
+function serves. `?stun=` picks one of the map's STUN servers, e.g.
+`/derpmap.json?stun=cloudflare` (unknown names fall back to bilibili).
+`npm run test:e2e:derpmap` checks the built map: both regions, the STUN switch, CORS and the 405.
 
 ## Protocol support
 
@@ -329,4 +347,5 @@ upstream for a while.
 | `scripts/e2e/derp-relay.mjs`      | End-to-end DERP relay checks over websockets                     |
 | `scripts/e2e/derp-client.mjs`     | DERP test client (tweetnacl boxes) shared by the harnesses       |
 | `scripts/e2e/derp-notify.mjs`     | Cross-isolate checks through the `pg_notify` bus                  |
+| `scripts/e2e/derpmap.mjs`         | Checks for the worker's `/derpmap.json` route                     |
 | `wrangler.jsonc`                  | Worker config, bindings, compatibility                           |
